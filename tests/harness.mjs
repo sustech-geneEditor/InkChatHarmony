@@ -1,0 +1,162 @@
+// Only SDK boundaries are stubbed. Load the actual ArkTS classes as JavaScript on Node 24+.
+import { readFileSync, mkdtempSync, writeFileSync, existsSync, openSync, closeSync, fsyncSync,
+  writeSync, renameSync, unlinkSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { stripTypeScriptTypes } from 'node:module';
+import { fileURLToPath } from 'node:url';
+import { randomUUID } from 'node:crypto';
+
+const root = fileURLToPath(new URL('../entry/src/main/ets/', import.meta.url));
+const read = (name) => readFileSync(join(root, name + '.ets'), 'utf8');
+export const base = 'https://example.test/v1';
+export const other = 'https://different.test/v1';
+export const fixture = 'unit-fixture-not-a-credential';
+const core = name => read('core/' + name).replace(/^import [^;]+;\s*/gm, '');
+const convert = source => stripTypeScriptTypes(source.replace(/^export /gm, ''), { mode:'strip' });
+export function runtime(ui = false) {
+  const folder = mkdtempSync(join(tmpdir(), 'ink-memory-'));
+  const path = join(folder, 'memory-v1.json');
+  const archive = join(folder, 'inkchat.json');
+  const state = { folder, path, archive, fail: '', requests: [], dialogs: [], writes: 0 };
+  const records = new Map();
+  const Tag = Object.fromEntries(['ALIAS','SECRET','ACCESSIBILITY','REQUIRE_PASSWORD_SET','SYNC_TYPE',
+    'DATA_LABEL_CRITICAL_1','RETURN_TYPE','AUTH_TYPE','CONFLICT_RESOLUTION'].map(name=>[name,name]));
+  const idOf = q=>new TextDecoder().decode(q.get(Tag.ALIAS));
+  const duplicate = row=>new Map([...row].map(([k,v])=>[k,v instanceof Uint8Array?v.slice():v]));
+  const fault = code => { throw Object.assign(new Error('simulated system error'),{code}); };
+  const asset = {
+    Tag, records, locked:false, passcode:true, fail:'', reads:0, wait:null,
+    ReturnType:{ALL:0,ATTRIBUTES:1}, SyncType:{NEVER:0}, Accessibility:{DEVICE_UNLOCKED:2},
+    AuthType:{NONE:0}, ConflictResolution:{THROW_ERROR:1}, ErrorCode:{NOT_FOUND:24000002},
+    async query(q) {
+      if(this.fail==='query') fault(24000001);
+      if(q.get(Tag.RETURN_TYPE)===1) {
+        return [...records.values()].map(row=>new Map([[Tag.ALIAS,row.get(Tag.ALIAS).slice()]]));
+      }
+      this.reads++;
+      if(this.wait) await this.wait;
+      if(this.locked || !this.passcode) fault(24000005);
+      const id=idOf(q);
+      if(!records.has(id))fault(24000002);
+      return [duplicate(records.get(id))];
+    },
+    async add(q) {
+      if(this.locked || !this.passcode) fault(24000005);
+      if(this.fail==='add')fault(24000001);
+      if(records.has(idOf(q)))fault(24000003);
+      records.set(idOf(q),duplicate(q));
+    },
+    async update(q, attrs) {
+      if(this.fail==='update' || this.locked)fault(24000005);
+      if(!records.has(idOf(q)))fault(24000002);
+      records.get(idOf(q)).set(Tag.SECRET,attrs.get(Tag.SECRET).slice());
+    },
+    async remove(q) {
+      if(this.fail==='remove')fault(24000004);
+      if(!records.delete(idOf(q)))fault(24000002);
+    }
+  };
+  state.asset = asset;
+  state.visits = [];
+  state.requestMatches = [];
+  const guard = stage => { if (stage === state.fail) throw new Error('offline fault ' + stage); };
+  const fs = {
+    OpenMode: { CREATE: 1, WRITE_ONLY: 2, TRUNC: 4 },
+    accessSync: existsSync,
+    openSync(name) { guard('open'); return { fd: openSync(name, 'w') }; },
+    writeSync(fd, data) {
+      guard('write');
+      return writeSync(fd, state.fail === 'short' ? data.slice(0, 9) : data);
+    },
+    fsyncSync(fd) { guard('sync'); fsyncSync(fd); },
+    closeSync(handle) { closeSync(typeof handle === 'number' ? handle : handle.fd); },
+    readTextSync(name) { guard('read'); return readFileSync(name, 'utf8'); },
+    renameSync(from, to) { guard('rename'); renameSync(from, to); state.writes++; },
+    unlinkSync
+  };
+  // Keep details of unexpected host filesystem failures out of production.
+  for (const [name, fn] of Object.entries(fs)) {
+    if (typeof fn !== 'function') continue;
+    fs[name] = (...args) => {
+      try { return fn(...args); }
+      catch (error) { state.lastIOError = [name, error.code || error.name]; throw error; }
+    };
+  }
+  const kit = {
+    fs, canIUse:()=>asset.available!==false, deviceInfo: { sdkApiVersion: 26 },
+    http: {
+      RequestMethod: { POST:'POST' },
+      createHttp() {
+        const evt = { destroyed: false, status:200 };
+        return {
+          on(event, fn) { evt[event] = fn; },
+          destroy() { evt.destroyed = true; },
+          requestInStream(url, options) {
+            state.requestMatches.push(options.header.Authorization === 'Bearer ' + fixture);
+            evt.url = url;
+            evt.payload = JSON.parse(options.extraData);
+            evt.redirects = options.maxRedirects;
+            state.requests.push(evt);
+            return new Promise((resolve, reject) => {
+              evt.resolve = resolve;
+              evt.reject = reject;
+            });
+          }
+        };
+      }
+    },
+    asset, util: { generateRandomUUID: randomUUID.bind(null,{}), TextEncoder:{create:()=>({encodeInto:s=>new TextEncoder().encode(s)})}, TextDecoder: { create() {
+      const decoder = new TextDecoder();
+      return { decodeToString(bytes, options) { return decoder.decode(bytes, options); } };
+    } } },
+    getContext: () => ({filesDir:folder, openLink: async url=>state.visits.push(url)}), Scroller: class { scrollEdge() {} },
+    Edge: {Bottom:0}, AlertDialog: {show(cfg) { state.dialogs.push(cfg); } },
+    promptAction: { showToast() {} }
+  };
+  const names = ['MemoryProposals','WebSearch','Chat','CredentialStore','Snapshot','Archive','Transport','MemoryPolicy','MemoryStore'];
+  const source = names.map(core).join('\n');
+  const page = ui ? read('pages/Index').split('  @Builder')[0].replace(/^import [^;]+;\s*/gm, '')
+    .replace(/@Entry\s*@Component\s*struct Index \{/, 'class Index {').replace(/@State /g,'') + '\n}' : '';
+  const panel = ui ? read('pages/MemoryPanel').split('  @Builder')[0].replace(/^import [^;]+;\s*/gm,'')
+    .replace(/@Component\s*export struct MemoryPanel \{/, 'class MemoryPanel {')
+    .replace(/@(State|Prop) /g,'') + '\n}' : '';
+  const api = 'Settings,Thread,Turn,Transport,bodyFor,ReplyReader,normalizeBase,Archive,saveArchive,loadArchive,' +
+    'MemoryStore,Note,MemoryScope,ChangeSet,Suggestion,automaticNotes,explicitNotes,localAction,selectMemory,' +
+    'noteError,characterCount,normalizedNote,MemoryRef,matchesNote,SearchInfo,SearchReader,publicHost,searchSpans,' +
+    'restoreSearch,searchLabel,CredentialStore,validConnectionId,endpoint' + (ui ? ',Index,MemoryPanel':'');
+  const init = new Function(...Object.keys(kit), convert(source + '\n' + page + '\n' + panel) + '\nreturn {' + api + '};');
+  const classes = init(...Object.values(kit));
+  if (ui) {
+    classes.Index.prototype.getUIContext = () => ({
+      getHostContext: kit.getContext, showAlertDialog: kit.AlertDialog.show
+    });
+    classes.MemoryPanel.prototype.getUIContext = classes.Index.prototype.getUIContext;
+  }
+  return Object.assign(state, classes, {
+    readFile(file = path) { return readFileSync(file, 'utf8'); },
+    exists(file = path) { return existsSync(file); },
+    seed(content) { writeFileSync(path, content, 'utf8'); },
+    store(url = base, consent = true) {
+      const db = new classes.MemoryStore();
+      db.open(folder, url);
+      db.bind(url, consent);
+      return db;
+    },
+    cleanup() { rmSync(folder, { recursive:true, force:true }); }
+  });
+}
+
+export async function deliver(evt, text, code = 200, stride = 1) {
+  evt.resolve(code);
+  await Promise.resolve();
+  const bytes = new TextEncoder().encode(text);
+  for (let i = 0; i < bytes.length; i += stride) evt.dataReceive(bytes.slice(i, i + stride).buffer);
+  evt.dataEnd();
+  await Promise.resolve();
+}
+
+export function successful(text = '这是离线回答。') {
+  return 'data: ' + JSON.stringify({type:'response.output_text.delta',delta:text}) + '\n\n' +
+    'data: ' + JSON.stringify({type:'response.completed',response:{status:'completed'}}) + '\n\n';
+}

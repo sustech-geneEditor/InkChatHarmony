@@ -1,0 +1,17 @@
+// Usage: node tests/run-offline.mjs (Node 24+, no package installation).
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+const cwd = fileURLToPath(new URL('../', import.meta.url));
+const suites = [
+  ['check.mjs'],
+  ['--test','--test-reporter=spec','tests/memory.test.mjs','tests/session.test.mjs','tests/proposals.test.mjs',
+    'tests/connection.test.mjs','tests/search.test.mjs'],
+  ['tests/experiment.mjs'],
+  ['tests/validation.mjs']
+];
+for (const args of suites) {
+  const result = spawnSync(process.execPath, ['--no-warnings', ...args], { cwd, stdio:'inherit', windowsHide:true });
+  if (result.error) throw result.error;
+  if (result.status !== 0) process.exit(result.status ?? 1);
+}
+console.log('PASS: offline memory, credential and web search checks complete');

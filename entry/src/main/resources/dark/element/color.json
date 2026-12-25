@@ -1,0 +1,10 @@
+{
+  "color": [
+    { "name": "launch_background", "value": "#101010" },
+    { "name": "ink", "value": "#F5F5F5" },
+    { "name": "secondary", "value": "#BBBBBB" },
+    { "name": "surface", "value": "#292929" },
+    { "name": "source", "value": "#8EDAC0" },
+    { "name": "warning", "value": "#FFABA0" }
+  ]
+}

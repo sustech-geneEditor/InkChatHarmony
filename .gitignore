@@ -1,0 +1,47 @@
+# DevEco Studio, Hvigor, OHPM and local SDK configuration
+.idea/
+.hvigor/
+.cache/
+.preview/
+**/build/
+**/oh_modules/
+**/node_modules/
+local.properties
+*.iml
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
+
+# Never publish local signing, identity material or test accounts
+.sign/
+signing/
+sign-config*.json*
+*.p12
+*.pfx
+*.p7b
+*.cer
+*.crt
+*.jks
+*.keystore
+*.pem
+*.key
+*.der
+*.mobileprovision
+*.csr
+.env
+.env.*
+auth.json
+credentials.json
+*.har
+*.hap
+*.hsp
+*.app
+*.apks
+
+# User data / diagnostic exports
+inkchat.json*
+memory-v1.json*
+*.hprof
+*.heapsnapshot
+*.trace
