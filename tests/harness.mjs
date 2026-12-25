@@ -98,11 +98,25 @@ export function runtime(ui = false, v2 = false) {
       db ??= new DatabaseSync(':memory:');
       return {
         async executeSql(sql){ db.exec(sql); },
-        executeSync(sql,args) {
+        async createTransaction(){
+          db.exec('BEGIN');
+          state.migrations=(state.migrations||0)+1;
+          state.migrating=true;
+          const store=this;
+          return {
+            executeSync(sql,args){store.executeSync(sql,args,true)},
+            querySqlSync(sql,args){return store.querySqlSync(sql,args,true)},
+            async commit(){guard('commit');db.exec('COMMIT');state.migrating=false},
+            async rollback(){db.exec('ROLLBACK');state.migrating=false}
+          };
+        },
+        executeSync(sql,args,owned=false) {
+          if (state.migrating && !owned) throw new Error('wrong transaction writer');
           if (state.sqlFail && sql.includes(state.sqlFail)) throw new Error('test write failure');
           stmt(sql).run(...args);
         },
-        querySqlSync(sql,args) {
+        querySqlSync(sql,args,owned=false) {
+          if (state.migrating && !owned) throw new Error('reader cannot see pending rows');
           const s = stmt(sql);
           s.setReturnArrays(true);
           const values = s.all(...args);
@@ -116,6 +130,7 @@ export function runtime(ui = false, v2 = false) {
     }
   };
   const kit = {
+    hilog:{info(){},error(){}},
     relationalStore, intelligence:{ModelVersion:{BASIC_MODEL:1},async getTextEmbeddingModel(){
       if(!state.embed) fault(801);
       return {async loadModel(){},async releaseModel(){},getEmbedding:state.embed};

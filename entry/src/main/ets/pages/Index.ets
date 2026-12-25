@@ -1,3 +1,4 @@
+import { hilog } from '@kit.PerformanceAnalysisKit';
 import { common } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { CredentialStore, validSecret, connectionError } from '../core/CredentialStore';
@@ -104,7 +105,10 @@ struct Index {
       this.directory = context.filesDir;
       this.diskWarning = db.warning;
       this.openArchive(db.archive());
-    } catch {
+      hilog.info(0x0001, 'InkStore', 'page-ready');
+    } catch (error) {
+      const code = (error as BusinessError).code;
+      hilog.error(0x0001, 'InkStore', 'page-error=%{public}d', Number.isInteger(code) ? code : 0);
       this.directory = '';
       this.database?.close();
       this.database = undefined;

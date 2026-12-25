@@ -1,3 +1,5 @@
+import { hilog } from '@kit.PerformanceAnalysisKit';
+import { BusinessError, deviceInfo } from '@kit.BasicServicesKit';
 import { relationalStore } from '@kit.ArkData';
 import { common } from '@kit.AbilityKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
@@ -54,8 +56,10 @@ function diskTurn(raw: Turn, old: boolean): Turn {
 
 // All access is scoped to an app-only, encrypted S3 RDB. Never store credentials here.
 export class MemoryDatabase implements ProfileStorage {
+  private step: number = 0;
   private db: relationalStore.RdbStore;
   private depth: number = 0;
+  private migration?: relationalStore.Transaction;
   space: string = '';
   warning: string = '';
 
@@ -68,14 +72,19 @@ export class MemoryDatabase implements ProfileStorage {
       name: 'inkchat-v2.db', securityLevel: relationalStore.SecurityLevel.S3, encrypt: true
     };
     const db = await relationalStore.getRdbStore(context, config);
+    const result = new MemoryDatabase(db);
     try {
       for (let i = 0; i < SCHEMA.length; i++) {
+        result.step = i + 1;
         await db.executeSql(SCHEMA[i]);
       }
-      const result = new MemoryDatabase(db);
-      result.migrate(context.filesDir);
+      await result.migrate(context.filesDir);
+      hilog.info(0x0001, 'InkStore', 'archive-ready');
       return result;
-    } catch {
+    } catch (error) {
+      const number = (error as BusinessError).code;
+      hilog.error(0x0001, 'InkStore', 'stage=%{public}d code=%{public}d', result.step,
+        Number.isInteger(number) ? number : 0);
       await db.close();
       throw new Error('Cannot initialize encrypted archive');
     }
@@ -86,11 +95,15 @@ export class MemoryDatabase implements ProfileStorage {
   }
 
   run(sql: string, args: relationalStore.ValueType[] = []): void {
-    this.db.executeSync(sql, args);
+    if (this.migration) {
+      this.migration.executeSync(sql, args);
+    } else {
+      this.db.executeSync(sql, args);
+    }
   }
 
   rows(sql: string, args: relationalStore.ValueType[] = []): string[][] {
-    const result = this.db.querySqlSync(sql, args);
+    const result = this.migration ? this.migration.querySqlSync(sql, args) : this.db.querySqlSync(sql, args);
     const rows: string[][] = [];
     try {
       const size = result.columnCount;
@@ -113,7 +126,7 @@ export class MemoryDatabase implements ProfileStorage {
   }
 
   write(action: () => void): void {
-    if (this.depth) {
+    if (this.depth || this.migration) {
       action();
       return;
     }
@@ -122,9 +135,9 @@ export class MemoryDatabase implements ProfileStorage {
     try {
       action();
       this.db.commit();
-    } catch {
+    } catch (error) {
       this.db.rollBack();
-      throw new Error('Local transaction failed');
+      throw error as Error;
     } finally {
       this.depth--;
     }
@@ -138,15 +151,40 @@ export class MemoryDatabase implements ProfileStorage {
     this.run('INSERT OR REPLACE INTO app_state(k,v) VALUES(?,?)', [key, value]);
   }
 
-  private migrate(dir: string): void {
+  // ArkData store queries can use a separate reader and see only committed rows.
+  // During initialization no other caller has access to this instance.
+  private async importVerified(action: () => void): Promise<void> {
+    if (deviceInfo.sdkApiVersion < 14) {
+      this.write(action);
+      return;
+    }
+    const transaction = await this.db.createTransaction();
+    this.migration = transaction;
+    try {
+      action();
+      await transaction.commit();
+    } catch (error) {
+      await transaction.rollback();
+      throw error as Error;
+    } finally {
+      this.migration = undefined;
+    }
+  }
+
+  private async migrate(dir: string): Promise<void> {
+    this.step = 20;
     const version = this.value('schema');
     if (version && version !== '2') {
       throw new Error('Unsupported archive');
     }
     if (!version) {
+      this.step = 21;
       const legacy = loadArchive(dir);
+      this.step = 22;
       const old = readMemory(dir);
-      this.write(() => {
+      this.step = 23;
+      await this.importVerified(() => {
+        this.step = 24;
         if (this.value('schema')) {
           return;
         }
@@ -156,11 +194,15 @@ export class MemoryDatabase implements ProfileStorage {
             s.summarize = false;
           }
           const doc = JSON.stringify(s);
+          this.step = 25;
           this.run('INSERT INTO memories(space,doc) VALUES(?,?)', [s.base, doc]);
+          this.step = 26;
           if (this.first('SELECT doc FROM memories WHERE space=?', [s.base]) !== doc) {
+            this.step = 27;
             throw new Error('Profile mismatch');
           }
         });
+        this.step = 28;
         legacy.threads.forEach((item: Thread, index: number) => {
           if (!item.id || !item.base) {
             throw new Error('Unscoped legacy conversation');
@@ -180,23 +222,34 @@ export class MemoryDatabase implements ProfileStorage {
             throw new Error('History mismatch');
           }
         });
+        this.step = 29;
         this.settings(legacy.config, legacy.connectionId ?? '', legacy.resumeId ?? legacy.threads[0]?.id ?? '',
           legacy.config.base);
+        this.step = 30;
         if (Number(this.first('SELECT COUNT(*) FROM conversations')) !== legacy.threads.length ||
           this.value('config') !== JSON.stringify(new Settings(legacy.config.base, legacy.config.model,
             legacy.config.responses, legacy.config.stream))) {
+          this.step = 31;
           throw new Error('Migration failed');
         }
+        this.step = 32;
         if (this.value('connection') !== (legacy.connectionId ?? '') ||
           this.value('resume') !== (legacy.resumeId ?? legacy.threads[0]?.id ?? '')) {
+          this.step = 33;
           throw new Error('Connection mismatch');
         }
+        this.step = 34;
         this.put('schema', '2');
         this.put('cleanup', 'needed');
       });
+      if (this.value('schema') !== '2') {
+        throw new Error('Archive not committed');
+      }
     }
     // A committed marker is authoritative even if cleanup was interrupted. Never import twice.
+    this.step = 35;
     if (this.value('cleanup') === 'needed' && this.value('schema') === '2') {
+      this.step = 36;
       this.archive();
       try {
         const names: string[] = ['memory-v1.json.tmp', 'inkchat.json.tmp', 'memory-v1.json', 'inkchat.json'];

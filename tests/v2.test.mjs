@@ -73,6 +73,28 @@ test('legacy migration verifies, removes JSON, restores profile and learns undat
   assert.equal(reopened.engine.backfill(8),0);
   assert.equal(x.requests.length,0);
 });
+test('upgrade with no chats and one empty profile verifies inside one transaction and survives failed commit',async t=>{
+  const {x,p,boot}=await setup(t,x=>{
+    x.saveArchive(x.folder,new x.Settings(base,'model',true),[]);
+    x.store().configure(true,true);
+    x.fail='commit';
+  });
+  assert.ok(p.diskWarning);
+  assert.equal(x.migrations,1);
+  assert.ok(x.exists() && x.exists(x.archive));
+  assert.equal(x.migrating,false);
+  x.fail='';
+  const restored=await boot();
+  assert.equal(restored.diskWarning,'');
+  assert.equal(restored.config.base,base);
+  assert.equal(restored.scope.enabled,true);
+  assert.equal(restored.scope.summarize,false);
+  assert.equal(x.exists(),false);
+  assert.equal(x.exists(x.archive),false);
+  assert.equal((await boot()).scope.enabled,true);
+  assert.equal(x.migrations,2);
+  assert.equal(x.requests.length,0);
+});
 test('migration rollback on SQL error preserves original files and retries once',async t=>{
   const {p,x,boot}=await setup(t,x=>{oldFiles(x); x.sqlFail='INSERT INTO messages'});
   assert.equal(p.directory,'');
