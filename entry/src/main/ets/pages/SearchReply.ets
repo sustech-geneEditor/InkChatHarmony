@@ -1,3 +1,5 @@
+import { FormulaReply } from './FormulaReply';
+import { hasFormula } from '../core/Formula';
 import { SearchInfo, SourceLink, SearchSpan, searchLabel, searchSpans, publicHost } from '../core/WebSearch';
 
 @Component
@@ -11,24 +13,38 @@ export struct SearchReply {
     Column({ space: 8 }) {
       Text(searchLabel(this.info)).fontSize(13).lineHeight(20)
         .fontColor(this.info.completed && !this.info.interrupted ? $r('app.color.secondary') : $r('app.color.warning'))
-      Text() {
-        ForEach(searchSpans(this.content, this.info), (part: SearchSpan) => {
-          if (part.source < 0) {
-            Span(part.text)
-          } else {
-            Span(part.text).fontWeight(FontWeight.Medium).fontColor($r('app.color.source'))
-              .decoration({ type: TextDecorationType.Underline })
-              .onClick(() => this.onVisit(this.info.sources[part.source]))
-          }
-        }, (item: SearchSpan, index: number): string => index.toString() + '-' + item.source)
-      }.fontSize(16).lineHeight(26).fontColor($r('app.color.ink')).width('100%').copyOption(CopyOptions.LocalDevice)
+      if (hasFormula(this.content)) {
+        FormulaReply({ content: this.content, info: this.info, onVisit: this.onVisit })
+      } else {
+        this.PlainText()
+      }
       if (this.info.sources.length > 0) {
-        Button('来源  ' + this.info.sources.length + '    ›').fontSize(14).height(36)
-          .backgroundColor($r('app.color.surface')).fontColor($r('app.color.source'))
-          .accessibilityText('查看 ' + this.info.sources.length + ' 个网页来源')
-          .onClick(() => this.onList(this.info))
+        this.SourcesButton()
       }
     }.width('100%').alignItems(HorizontalAlign.Start)
+  }
+
+  @Builder
+  PlainText() {
+    Text() {
+      ForEach(searchSpans(this.content, this.info), (part: SearchSpan) => {
+        if (part.source < 0) {
+          Span(part.text)
+        } else {
+          Span(part.text).fontWeight(FontWeight.Medium).fontColor($r('app.color.source'))
+            .decoration({ type: TextDecorationType.Underline })
+            .onClick(() => this.onVisit(this.info.sources[part.source]))
+        }
+      }, (item: SearchSpan, index: number): string => index.toString() + '-' + item.source)
+    }.fontSize(16).lineHeight(26).fontColor($r('app.color.ink')).width('100%').copyOption(CopyOptions.LocalDevice)
+  }
+
+  @Builder
+  SourcesButton() {
+    Button('来源  ' + this.info.sources.length + '    ›').fontSize(14).height(36)
+      .backgroundColor($r('app.color.surface')).fontColor($r('app.color.source'))
+      .accessibilityText('查看 ' + this.info.sources.length + ' 个网页来源')
+      .onClick(() => this.onList(this.info))
   }
 }
 

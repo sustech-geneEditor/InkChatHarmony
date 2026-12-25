@@ -5,7 +5,7 @@ const cwd = fileURLToPath(new URL('../', import.meta.url));
 const suites = [
   ['check.mjs'],
   ['--test','--test-reporter=spec','tests/memory.test.mjs','tests/session.test.mjs','tests/proposals.test.mjs',
-    'tests/connection.test.mjs','tests/search.test.mjs','tests/v2.test.mjs'],
+    'tests/connection.test.mjs','tests/search.test.mjs','tests/v2.test.mjs','tests/formula.test.mjs'],
   ['tests/experiment.mjs'],
   ['tests/validation.mjs'],
   ['tests/recall-experiment.mjs']

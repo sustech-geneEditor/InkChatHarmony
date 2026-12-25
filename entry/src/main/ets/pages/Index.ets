@@ -2,6 +2,8 @@ import { common } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { CredentialStore, validSecret, connectionError } from '../core/CredentialStore';
 import { SearchInfo, SourceLink, publicHost, sensitiveSearch } from '../core/WebSearch';
+import { FormulaReply } from './FormulaReply';
+import { hasFormula } from '../core/Formula';
 import { SearchReply, SourcePanel } from './SearchReply';
 import { Archive, loadArchive, saveArchive } from '../core/Archive';
 import { Settings, Thread, Turn, endpoint, normalizeBase, usesHighReasoning } from '../core/Chat';
@@ -1496,6 +1498,8 @@ struct Index {
                     onVisit: (item: SourceLink) => this.openSource(item),
                     onList: (info: SearchInfo) => this.showSources(info)
                   })
+                } else if (hasFormula(turn.content)) {
+                  FormulaReply({ content: turn.content })
                 } else {
                   this.Reply(turn.content)
                 }
@@ -1512,7 +1516,9 @@ struct Index {
               if (this.searchProgress) {
                 Text(this.searchProgress).fontSize(13).fontColor($r('app.color.source')).width('100%')
               }
-              if (this.partial || !this.searchProgress) {
+              if (this.partial && hasFormula(this.partial)) {
+                FormulaReply({ content: this.partial })
+              } else if (this.partial || !this.searchProgress) {
                 Text(this.partial || '正在思考…').fontSize(16).lineHeight(26).fontColor($r('app.color.ink')).width('100%')
               }
             }.width('100%')

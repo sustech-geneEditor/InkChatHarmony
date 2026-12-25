@@ -151,7 +151,7 @@ export function runtime(ui = false, v2 = false) {
     promptAction: { showToast() {} }
   };
   const names = ['MemoryProposals','WebSearch','Chat','CredentialStore','Snapshot','Archive','Transport','MemoryPolicy','MemoryStore',
-    'MemoryDatabase','MemoryLearner','LocalVectors','MemoryRetriever','MemorySummarizer','MemoryEngine'];
+    'MemoryDatabase','MemoryLearner','LocalVectors','MemoryRetriever','MemorySummarizer','MemoryEngine','Formula'];
   const source = names.map(core).join('\n');
   const page = ui ? read('pages/Index').split('  @Builder')[0].replace(/^import [^;]+;\s*/gm, '')
     .replace(/@Entry\s*@Component\s*struct Index \{/, 'class Index {').replace(/@State /g,'') + '\n}' : '';
@@ -162,7 +162,8 @@ export function runtime(ui = false, v2 = false) {
     'MemoryStore,Note,MemoryScope,ChangeSet,Suggestion,automaticNotes,explicitNotes,localAction,selectMemory,' +
     'noteError,characterCount,normalizedNote,MemoryRef,matchesNote,SearchInfo,SearchReader,publicHost,searchSpans,' +
     'restoreSearch,searchLabel,CredentialStore,validConnectionId,endpoint,MemoryDatabase,MemoryLearner,' +
-    'LocalVectors,MemoryEngine,MemorySummarizer,MemoryRetriever,RecallPlan,tokenEstimate,recallSafe,memoryDay' + (ui ? ',Index,MemoryPanel':'');
+    'LocalVectors,MemoryEngine,MemorySummarizer,MemoryRetriever,RecallPlan,tokenEstimate,recallSafe,memoryDay,' +
+    'formulaScript,hasFormula,formulaPieces' + (ui ? ',Index,MemoryPanel':'');
   const init = new Function(...Object.keys(kit), convert(source + '\n' + page + '\n' + panel) + '\nreturn {' + api + '};');
   const classes = init(...Object.values(kit));
   if (ui) {
