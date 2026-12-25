@@ -5,9 +5,10 @@ const cwd = fileURLToPath(new URL('../', import.meta.url));
 const suites = [
   ['check.mjs'],
   ['--test','--test-reporter=spec','tests/memory.test.mjs','tests/session.test.mjs','tests/proposals.test.mjs',
-    'tests/connection.test.mjs','tests/search.test.mjs'],
+    'tests/connection.test.mjs','tests/search.test.mjs','tests/v2.test.mjs'],
   ['tests/experiment.mjs'],
-  ['tests/validation.mjs']
+  ['tests/validation.mjs'],
+  ['tests/recall-experiment.mjs']
 ];
 for (const args of suites) {
   const result = spawnSync(process.execPath, ['--no-warnings', ...args], { cwd, stdio:'inherit', windowsHide:true });

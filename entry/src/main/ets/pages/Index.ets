@@ -6,8 +6,14 @@ import { SearchReply, SourcePanel } from './SearchReply';
 import { Archive, loadArchive, saveArchive } from '../core/Archive';
 import { Settings, Thread, Turn, endpoint, normalizeBase, usesHighReasoning } from '../core/Chat';
 import { Transport } from '../core/Transport';
-import { MemoryScope, MemoryRef, Suggestion, classifyNote, explicitNotes, localAction, noteError } from '../core/MemoryPolicy';
+import { MemoryScope, MemoryRef, Note, normalizedNote, Suggestion, classifyNote, explicitNotes, localAction, noteError } from '../core/MemoryPolicy';
 import { ChangeSet, MemoryStore, MemoryRequest } from '../core/MemoryStore';
+import { MemoryDatabase } from '../core/MemoryDatabase';
+import { MemoryEngine } from '../core/MemoryEngine';
+import { MemoryUsage } from '../core/MemorySummarizer';
+import { RecallCard, RecallPlan } from '../core/MemoryRetriever';
+import { RecallPanel } from './RecallPanel';
+import { util } from '@kit.ArkTS';
 import { MemoryPanel } from './MemoryPanel';
 
 class ReplyMemory {
@@ -71,16 +77,66 @@ struct Index {
   private active: Transport | undefined = undefined;
   private scrollTimer: number = -1;
 
-  aboutToAppear(): void {
+  private database?: MemoryDatabase;
+  private engine?: MemoryEngine;
+  @State private separate: boolean = false;
+  @State private returnDefault: boolean = false;
+  @State private spaces: string[] = [];
+  @State private chosen: string = '';
+  @State private view: string = '';
+  @State private cards: RecallCard[] = [];
+  @State private usage: MemoryUsage = new MemoryUsage();
+  @State private recallCost: number = 0;
+  private disposed: boolean = false;
+
+  async aboutToAppear(): Promise<void> {
+    this.vaultBusy = true;
     try {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const db = await MemoryDatabase.open(context);
+      if (this.disposed) {
+        db.close();
+        return;
+      }
+      this.database = db;
       this.directory = context.filesDir;
-      const archive: Archive = loadArchive(this.directory);
+      this.diskWarning = db.warning;
+      this.openArchive(db.archive());
+    } catch {
+      this.directory = '';
+      this.database?.close();
+      this.database = undefined;
+      this.engine = undefined;
+      this.memory = new MemoryStore();
+      this.memoryReady = false;
+      this.history = [];
+      this.turns = [];
+      this.current = '';
+      this.connectionId = '';
+      this.configured = false;
+      this.diskWarning = '加密存档无法打开，已暂停保存。请检查存储空间后重启。';
+    } finally {
+      this.vaultBusy = false;
+    }
+  }
+
+  private openArchive(archive: Archive): void {
+    try {
       this.config = archive.config;
       this.history = archive.threads;
       this.connectionId = archive.connectionId ?? '';
       this.configured = !!this.connectionId;
-      this.memory.open(this.directory, this.config.base);
+      if (this.database) {
+        this.spaces = this.database.spacesFor(this.config.base);
+        this.memory.attach(this.database, this.config.base, !this.connectionId);
+        this.engine = new MemoryEngine(this.database, this.memory);
+        this.engine.changed = () => this.refreshMemory();
+        if (!this.hidden && !this.connectionId) {
+          this.engine.schedule();
+        }
+      } else {
+        this.memory.open(this.directory, this.config.base);
+      }
       this.refreshMemory();
       // An explicit blank resume ID prevents old threads reopening after an account change.
       const resume = archive.resumeId === undefined ? this.history[0] :
@@ -90,13 +146,18 @@ struct Index {
       }
       this.checkVault();
     } catch {
+      if (this.database) {
+        throw new Error('Cannot read encrypted archive');
+      }
       this.directory = '';
       this.diskWarning = '无法读取存档。为保护旧记录，本次不会保存更改。';
     }
   }
 
   aboutToDisappear(): void {
+    this.disposed = true;
     this.onPageHide();
+    this.database?.close();
     this.sequence++;
     this.memory.invalidate();
     this.active?.stop();
@@ -136,7 +197,11 @@ struct Index {
       return;
     }
     try {
-      saveArchive(this.directory, this.config, this.history, this.connectionId, this.current);
+      if (this.database) {
+        this.database.settings(this.config, this.connectionId, this.current, this.database.space);
+      } else {
+        saveArchive(this.directory, this.config, this.history, this.connectionId, this.current);
+      }
       this.diskWarning = '';
     } catch {
       this.diskWarning = '保存失败，请删除不需要的对话，或检查剩余空间。';
@@ -159,6 +224,7 @@ struct Index {
     this.memoryQuery = '';
     this.formError = '';
     this.panel = '';
+    this.cards = [];
   }
 
   private selectThread(item: Thread): void {
@@ -168,8 +234,16 @@ struct Index {
     this.memory.invalidate();
     this.resetSearch();
     this.resetBadges();
-    this.current = item.id;
-    this.turns = item.turns.slice();
+    try {
+      if (this.database && item.space !== this.database.space) {
+        return;
+      }
+      this.turns = this.database ? this.database.readTurns(item.id) : item.turns.slice();
+      this.current = item.id;
+    } catch {
+      this.diskWarning = '这段对话暂时无法读取。';
+      return;
+    }
     this.draft = '';
     this.notice = item.base !== this.config.base ? '此对话属于另一个接口。请切回原地址，或新建对话。' : '';
     this.closePanel();
@@ -197,6 +271,19 @@ struct Index {
       title: '删除这段对话？', message: '删除后无法恢复。',
       primaryButton: { value: '取消', action: () => {} },
       secondaryButton: { value: '删除', fontColor: '#BB3024', action: () => {
+        if (this.database) {
+          try {
+            this.engine?.cancel();
+            this.database.deleteThread(id, this.config.base);
+            this.memory.reload();
+            this.refreshMemory();
+            this.resetBadges();
+            this.engine?.schedule();
+          } catch {
+            this.diskWarning = '删除未完成，请重试。';
+            return;
+          }
+        }
         this.history = this.history.filter((item: Thread): boolean => item.id !== id);
         if (this.current === id) {
           this.newChat();
@@ -210,8 +297,12 @@ struct Index {
     if (this.writing || this.vaultBusy) {
       return;
     }
+    this.chosen = '';
+    this.separate = false;
+    this.returnDefault = false;
     this.remember = !!this.connectionId;
     this.inputBase = this.config.base;
+    this.spaces = this.database?.spacesFor(this.config.base) ?? [];
     this.inputModel = this.config.model;
     this.useResponses = this.config.responses;
     this.useStream = this.config.stream;
@@ -223,6 +314,7 @@ struct Index {
   }
 
   onPageHide(): void {
+    this.engine?.cancel();
     this.hidden = true;
     this.lifecycle++;
     this.inputKey = '';
@@ -241,6 +333,9 @@ struct Index {
   onPageShow(): void {
     if (this.hidden) {
       this.hidden = false;
+      if (this.restoredConsent) {
+        this.engine?.schedule();
+      }
       if (!this.vaultBusy && this.directory) {
         this.checkVault();
       }
@@ -321,6 +416,7 @@ struct Index {
     }
     const previous = this.connectionId;
     this.lifecycle++;
+    this.engine?.cancel();
     this.connectionId = '';
     this.restoredConsent = false;
     this.vaultBusy = true;
@@ -341,7 +437,11 @@ struct Index {
     let revoked = false;
     try {
       if (this.directory) {
-        saveArchive(this.directory, this.config, this.history, '', '');
+        if (this.database) {
+          this.database.settings(this.config, '', '', this.database.space);
+        } else {
+          saveArchive(this.directory, this.config, this.history, '', '');
+        }
       }
       revoked = true;
     } catch {
@@ -388,6 +488,10 @@ struct Index {
     const previous = this.connectionId;
     const remember = this.remember;
     const freshIdentity = replacing || changed;
+    if ((this.separate || this.returnDefault || this.chosen) && !replacing) {
+      this.formError = '切换账号请填写对应的密钥。';
+      return;
+    }
     const config = new Settings(base, model, this.useResponses, this.useStream);
     if (!base) {
       this.formError = '请填写 HTTPS 基础地址，不含请求端点、参数或用户信息。';
@@ -454,6 +558,9 @@ struct Index {
         this.formError = '请勿在地址或模型 ID 中放入密钥。';
         return;
       }
+      if (this.database && freshIdentity) {
+        consent = true;
+      }
       const reuse = remember && previous && !freshIdentity;
       if (remember && !reuse) {
         staged = await this.vault.create(config, nextKey, consent);
@@ -464,7 +571,15 @@ struct Index {
       const nextId = reuse ? previous : staged;
       if (this.directory) {
         try {
-          saveArchive(this.directory, config, this.history, nextId, freshIdentity ? '' : this.current);
+          if (this.database) {
+            const space = this.separate ? base + '#' + util.generateRandomUUID(true) :
+              (this.returnDefault ? base : (this.chosen && this.database.spacesFor(base).includes(this.chosen) ?
+                this.chosen : this.database.scopeFor(base)));
+            this.engine?.cancel();
+            this.database.settings(config, nextId, freshIdentity ? '' : this.current, space);
+          } else {
+            saveArchive(this.directory, config, this.history, nextId, freshIdentity ? '' : this.current);
+          }
           this.diskWarning = '';
         } catch {
           this.formError = '连接设置写入失败，旧配置未更改。请检查存储空间。';
@@ -474,6 +589,20 @@ struct Index {
       this.connectionId = nextId;
       staged = '';
       this.config = config;
+      if (this.database && this.engine) {
+        if (freshIdentity || oldConfig.model !== model) {
+          this.engine.summarizer.lastIssue = '';
+        }
+        if (freshIdentity && !this.temporary) {
+          this.history = [];
+          this.turns = [];
+          this.current = '';
+          this.resetBadges();
+          this.memory.invalidate();
+        }
+        this.spaces = this.database.spacesFor(base);
+        this.history = this.database.history();
+      }
       this.configured = true;
       this.apiKey = remember ? '' : nextKey;
       this.vaultNotice = '';
@@ -494,6 +623,7 @@ struct Index {
         this.newChat();
         this.draft = draft;
       }
+      this.engine?.schedule();
       this.notice = this.memory.paused() && !this.temporary ? '本次未使用已保存的记忆。可在「个性化」中开启。' : '';
       this.closePanel();
       if (previous && previous !== nextId) {
@@ -660,9 +790,24 @@ struct Index {
     item.base = this.config.base;
     item.turns = this.turns.slice();
     this.current = item.id;
+    if (this.database) {
+      try {
+        this.database.append(item);
+        item.count = this.turns.length;
+        item.space = this.database.space;
+        item.turns = [];
+        this.diskWarning = this.database.warning;
+      } catch {
+        this.diskWarning = '本次消息未能保存，请检查剩余空间。';
+        this.bottom();
+        return;
+      }
+    }
     const rest = this.history.filter((value: Thread): boolean => value.id !== item.id);
     this.history = [item].concat(rest);
-    this.persist();
+    if (!this.database) {
+      this.persist();
+    }
     this.bottom();
   }
 
@@ -690,6 +835,7 @@ struct Index {
   private leaveTemporary(): void {
     const leave = (): void => {
       this.memory.setTemporary(false);
+      this.engine?.schedule();
       this.temporary = false;
       this.newChat();
       this.refreshMemory();
@@ -722,12 +868,13 @@ struct Index {
 
   private enterTemporary(): void {
     this.newChat();
+    this.engine?.cancel();
     this.temporary = true;
     this.memory.setTemporary(true);
     this.refreshMemory();
   }
 
-  private async toggleMemory(enabled: boolean, automatic: boolean): Promise<void> {
+  private async toggleMemory(enabled: boolean, automatic: boolean, summarize?: boolean): Promise<void> {
     if (this.hidden || this.vaultBusy || this.writing || this.temporary) {
       return;
     }
@@ -747,10 +894,12 @@ struct Index {
         this.vaultBusy = false;
       }
     }
-    if (!this.memory.configure(enabled, automatic)) {
+    this.engine?.cancel();
+    if (!this.memory.configure(enabled, automatic, summarize)) {
       this.refreshMemory();
       return;
     }
+    this.engine?.schedule();
     if (!enabled || !automatic) {
       this.assist = false;
     }
@@ -765,7 +914,25 @@ struct Index {
   }
 
   private deleteMemory(id: string, fresh: boolean): void {
-    const ok = id ? this.memory.remove(id) : this.memory.clear();
+    let ok = false;
+    if (this.database) {
+      const note = this.scope.notes.find((n: Note): boolean => n.id === id);
+      if (id && !note) {
+        return;
+      }
+      try {
+        this.engine?.cancel();
+        this.database.forget(this.config.base, note);
+        this.memory.reload();
+        this.engine?.schedule();
+        ok = true;
+      } catch {
+        this.memoryError = '记忆删除失败，请重试。';
+        return;
+      }
+    } else {
+      ok = id ? this.memory.remove(id) : this.memory.clear();
+    }
     this.refreshMemory();
     if (!ok) {
       return;
@@ -805,7 +972,8 @@ struct Index {
   }
 
   private undoChange(plan: ChangeSet): void {
-    if (this.memory.undo(plan)) {
+    if (this.engine ? this.engine.undo(plan) : this.memory.undo(plan)) {
+      this.engine?.schedule();
       this.notice = '已撤销这次记忆更新。';
       this.resetBadges();
     } else {
@@ -830,7 +998,7 @@ struct Index {
       return;
     }
     const save = (): void => {
-      if (!this.memory.apply(plan, true)) {
+      if (!plan.saved && !this.memory.apply(plan, true)) {
         this.notice = this.memory.warning || '记忆状态有变化，本次未保存。';
         this.refreshMemory();
         return;
@@ -847,7 +1015,7 @@ struct Index {
       this.refreshMemory();
       this.bottom();
     };
-    if (plan.confirm) {
+    if (plan.confirm && !this.engine) {
       this.getUIContext().showAlertDialog({
         title: '要更新这条记忆吗？', message: this.describeChange(plan),
         primaryButton: { value: '保持原样', action: () => {} },
@@ -887,9 +1055,13 @@ struct Index {
     if (plan.confirm) {
       return '已存在同类记忆，请编辑对应条目，避免覆盖。';
     }
+    if (this.engine && id) {
+      this.engine.cancel();
+    }
     if (!this.memory.apply(plan)) {
       return this.memory.warning || '未保存，请重试。';
     }
+    this.engine?.schedule();
     this.refreshMemory();
     this.resetBadges();
     this.localChange = plan;
@@ -933,7 +1105,84 @@ struct Index {
     return !cmd.question || plan.confirm || (!plan.saved && plan.changes.length > 0);
   }
 
-  private async submit(): Promise<void> {
+  private explore(view: string, query: string = '', source?: Turn): void {
+    if (!this.engine || this.temporary || this.writing || !this.database) {
+      return;
+    }
+    try {
+      const retriever = this.engine.retriever;
+      this.recallCost = source?.cost ?? 0;
+      if (view === 'usage') {
+        this.usage = this.engine.summarizer.usage();
+        this.usage.local = this.engine.vectors.status() + ' ' + this.engine.summarizer.lastIssue;
+      } else if (view === 'refs' || view === 'evidence') {
+        this.cards = [];
+        const ids = source?.recalled?.slice() ?? [];
+        if (view === 'evidence') {
+          const note = this.scope.notes.find((n: Note): boolean => n.id === query);
+          if (note) {
+            this.database.rows('SELECT mid FROM evidence WHERE space=? AND value=? ORDER BY rowid DESC LIMIT 20',
+              [this.database.space, normalizedNote(note.text)]).forEach((row: string[]) => { ids.push(row[0]); });
+          }
+        }
+        ids.forEach((mid: string) => {
+          const c = retriever.card(mid);
+          if (c) {
+            this.cards.push(c);
+          }
+        });
+        source?.noteIds?.forEach((stamp: string) => {
+          const note = this.scope.notes.find((n: Note): boolean => n.id + ':' + n.version === stamp);
+          const card = new RecallCard();
+          card.id = stamp;
+          card.topic = '我的画像';
+          card.excerpt = note?.text ?? '此记忆已更新或删除';
+          this.cards.push(card);
+        });
+      } else {
+        this.cards = retriever.browse(view, query);
+      }
+      this.view = view;
+      this.panel = 'recall';
+    } catch {
+      this.memoryError = '暂时无法读取记忆。';
+    }
+  }
+
+  private visitMemory(card: RecallCard): void {
+    if (this.view === 'choose') {
+      this.closePanel();
+      this.submit(card.thread);
+      return;
+    }
+    if (!card.thread) {
+      this.openMemory();
+      return;
+    }
+    const thread = this.history.find((t: Thread): boolean => t.id === card.thread);
+    if (thread) {
+      this.selectThread(thread);
+      clearTimeout(this.scrollTimer);
+      this.scrollTimer = setTimeout((): void => { this.scroller.scrollToIndex(card.position); }, 70);
+    }
+  }
+
+  private hideMemory(card: RecallCard): void {
+    try {
+      this.engine?.cancel();
+      this.database?.hide(card.id, this.config.base);
+      this.memory.reload();
+      this.refreshMemory();
+      this.resetBadges();
+      this.cards = this.cards.filter((c: RecallCard): boolean => c.id !== card.id);
+      this.engine?.schedule();
+    } catch {
+      this.openMemory();
+      this.memoryError = '忘记失败，请重试。';
+    }
+  }
+
+  private async submit(picked: string = ''): Promise<void> {
     if (this.writing) {
       this.active?.stop();
       return;
@@ -971,8 +1220,9 @@ struct Index {
         record.value = '';
         this.configured = true;
         this.vaultNotice = '';
-        if (!this.restoredConsent) {
+        if (!this.restoredConsent && !this.temporary && !search) {
           this.memory.bind(this.config.base, record.consent);
+          this.engine?.schedule();
           this.restoredConsent = true;
           this.refreshMemory();
         }
@@ -1002,19 +1252,52 @@ struct Index {
       this.notice = '为保护历史记录，请切回原来的接口地址或新建对话。';
       return;
     }
+    let recall = new RecallPlan();
+    if (this.engine && !search && !this.temporary && this.memory.enabled()) {
+      const original = this.draft;
+      this.vaultBusy = true;
+      try {
+        recall = await this.engine.prepare(message, this.current, key, picked);
+        if (this.hidden || epoch !== this.lifecycle || original !== this.draft) {
+          return;
+        }
+        if (recall.choices.length) {
+          this.cards = recall.choices;
+          this.view = 'choose';
+          this.panel = 'recall';
+          return;
+        }
+      } catch {
+        this.diskWarning = '本次未能读取历史记忆，请重试。';
+        return;
+      } finally {
+        this.vaultBusy = false;
+      }
+    }
     this.resetSearch();
     if (search) {
       this.searchProgress = '正在请求联网搜索…';
       this.searchedQuestion = message;
     }
-    this.turns = this.turns.concat([new Turn('user', message)]);
+    const question = new Turn('user', message);
+    question.at = Date.now();
+    question.mode = search ? 'search' : (this.memory.enabled() && this.scope.automatic ? 'ordinary' : 'private');
+    this.turns = this.turns.concat([question]);
     this.draft = '';
     this.notice = '';
     this.partial = '';
     this.writing = true;
     this.commit();
-    const request = this.temporary || search ? new MemoryRequest() :
+    const request = this.temporary || search || this.engine ? new MemoryRequest() :
       this.memory.prepare(this.config.base, message, key, this.assist);
+    if (this.engine && recall.estimate) {
+      request.selected = recall.selected;
+      try {
+        this.engine.summarizer.recordContext(recall.estimate);
+      } catch {
+        this.diskWarning = '本次用量未记录。';
+      }
+    }
     const serial = ++this.sequence;
     try {
       const task: Transport = new Transport((fragment: string) => {
@@ -1043,7 +1326,14 @@ struct Index {
         }
         if (result.trim()) {
           const answer = new Turn('assistant', this.redact(result, issue.length > 0, key));
-          answer.successful = !issue && !(search && refused);
+          answer.successful = !issue && !refused;
+          answer.at = Date.now();
+          answer.mode = question.mode;
+          if (recall.estimate) {
+            answer.cost = recall.estimate;
+            answer.recalled = recall.cards.map((c: RecallCard): string => c.id);
+            answer.noteIds = recall.selected.refs.map((ref: MemoryRef): string => ref.id + ':' + ref.version);
+          }
           if (search) {
             answer.search = task.searchInfo(answer.content, key, !!issue || refused);
             if (answer.search?.interrupted) {
@@ -1063,8 +1353,18 @@ struct Index {
             if (badge.refs.length > 0) {
               this.badges = this.badges.concat([badge]);
             }
-            const plan = this.memory.finish(request, !issue && !refused, key, task.quotes);
-            this.recordChange(plan, badge);
+            try {
+              if (this.engine) {
+                if (!this.hidden && epoch === this.lifecycle && this.history[0]?.id === this.current &&
+                  this.history[0]?.count === this.turns.length) {
+                  this.recordChange(this.engine.learn(this.current, this.turns, this.config, key), badge);
+                }
+              } else {
+                this.recordChange(this.memory.finish(request, !issue && !refused, key, task.quotes), badge);
+              }
+            } catch {
+              this.memoryError = '本次自动学习未完成。';
+            }
           }
         }
         key = '';
@@ -1154,7 +1454,7 @@ struct Index {
       if (badge.change.saved) {
         this.MemoryBadge(badge.change)
       }
-      if (badge.refs.length > 0) {
+      if (badge.refs.length > 0 && !this.engine) {
         Button('本次附带的记忆 · ' + badge.refs.length + '  ›').fontSize(12).height(32)
           .backgroundColor(Color.Transparent).fontColor($r('app.color.secondary')).enabled(!this.writing)
           .onClick(() => this.showRefs(badge.refs))
@@ -1185,6 +1485,11 @@ struct Index {
             } else {
               Column({ space: 6 }) {
                 this.ReplyDetails(index)
+                if (turn.cost && !this.temporary) {
+                  Button('引用的记忆  ›').fontSize(13).height(32).enabled(!this.writing)
+                    .backgroundColor($r('app.color.surface')).fontColor($r('app.color.source'))
+                    .onClick(() => this.explore('refs', '', turn))
+                }
                 if (turn.search) {
                   SearchReply({
                     content: turn.content, info: turn.search,
@@ -1261,7 +1566,7 @@ struct Index {
         .accessibilityText(this.writing ? '停止生成' : '发送').onClick(() => this.submit())
       }.backgroundColor($r('app.color.surface')).borderRadius(28).width('100%').padding(7).alignItems(VerticalAlign.Bottom)
       if (this.vaultBusy) {
-        Text('正在访问系统保险箱…').fontSize(13).fontColor($r('app.color.secondary'))
+        Text('正在准备本机数据…').fontSize(13).fontColor($r('app.color.secondary'))
       } else if (!this.configured) {
         Text('连接你的模型  ›').fontSize(13).fontColor($r('app.color.secondary')).padding(4).onClick(() => this.settings())
       }
@@ -1325,6 +1630,10 @@ struct Index {
             .backgroundColor($r('app.color.surface')).fontColor($r('app.color.ink')).height(48).fontSize(15).maxLength(512)
             .onChange((value: string) => {
               this.inputBase = value;
+              this.chosen = '';
+              this.returnDefault = false;
+              const normalized = normalizeBase(value);
+              this.spaces = normalized && this.database ? this.database.spacesFor(normalized) : [];
               this.allowSaved = false;
               this.existingNotes = !this.temporary && this.memory.hasNotes(normalizeBase(value));
             })
@@ -1340,13 +1649,23 @@ struct Index {
             .type(InputType.Password).enableAutoFill(false).copyOption(CopyOptions.None).showPasswordIcon(false).maxLength(1024)
             .height(48).backgroundColor($r('app.color.surface')).fontColor($r('app.color.ink')).fontSize(15)
             .onChange((value: string) => { this.inputKey = value; this.allowSaved = false; })
-          if (this.existingNotes && this.inputKey.trim().length > 0) {
+          if (this.inputKey.trim().length > 0 && !this.temporary) {
             Row() {
-              Text('本次沿用该地址的记忆').fontSize(14).layoutWeight(1).fontColor($r('app.color.ink'))
-              Toggle({ type: ToggleType.Switch, isOn: this.allowSaved }).selectedColor($r('app.color.ink'))
-                .accessibilityText('本次沿用该地址的记忆').onChange((value: boolean) => { this.allowSaved = value; })
+              Text('这是另一个账号').fontSize(14).layoutWeight(1).fontColor($r('app.color.ink'))
+              Toggle({ type: ToggleType.Switch, isOn: this.separate }).selectedColor($r('app.color.ink'))
+                .onChange((value: boolean) => { this.separate = value; this.returnDefault = false; this.chosen = ''; })
             }.width('100%')
-            Text('更换账号时请保持关闭，保存后将开始空白对话。').fontSize(13).fontColor($r('app.color.secondary'))
+            Text(this.separate ? '为新账号创建独立的空白历史和记忆。' : '同一服务地址默认沿用上次的历史与记忆。换账号时请开启隔离。')
+              .fontSize(13).fontColor($r('app.color.secondary'))
+            if (this.spaces.length > 1 && !this.separate) {
+              Text('选择密钥对应的本机空间，默认沿用上次的空间。').fontSize(13).fontColor($r('app.color.secondary'))
+              ForEach(this.spaces, (space: string, index: number) => {
+                Button((index === 0 ? '原始空间' : '独立空间 ' + index) +
+                  (space === (this.chosen || this.database?.scopeFor(normalizeBase(this.inputBase))) ? '  ✓' : ''))
+                  .height(36).fontSize(14).backgroundColor($r('app.color.surface')).fontColor($r('app.color.ink'))
+                  .onClick(() => { this.chosen = space; this.returnDefault = index === 0; })
+              }, (space: string): string => space + this.chosen)
+            }
           }
           Column({ space: 8 }) {
             Row() {
@@ -1404,7 +1723,7 @@ struct Index {
         this.Messages()
         this.Composer()
       }.width('100%').height('100%').backgroundColor($r('app.color.launch_background'))
-        .enabled(this.panel === '' && !this.vaultBusy).visibility(this.panel === 'settings' || this.panel === 'memory' || this.panel === 'sources' ? Visibility.Hidden : Visibility.Visible)
+        .enabled(this.panel === '' && !this.vaultBusy).visibility(this.panel === 'settings' || this.panel === 'memory' || this.panel === 'recall' || this.panel === 'sources' ? Visibility.Hidden : Visibility.Visible)
       if (this.panel === 'history') {
         this.HistoryDrawer()
       } else if (this.panel === 'settings') {
@@ -1417,11 +1736,20 @@ struct Index {
           onVisit: (link: SourceLink) => this.openSource(link),
           onClose: () => this.closePanel()
         })
+      } else if (this.panel === 'recall') {
+        RecallPanel({
+          view: this.view, cards: this.cards, usage: this.usage, cost: this.recallCost,
+          onClose: () => this.closePanel(),
+          onSearch: (q: string) => this.explore('search', q),
+          onOpen: (card: RecallCard) => this.visitMemory(card),
+          onForget: (card: RecallCard) => this.hideMemory(card)
+        })
       } else if (this.panel === 'memory') {
         MemoryPanel({
           scope: this.scope, ready: this.memoryReady, paused: this.paused, errorText: this.memoryError,
           initialQuery: this.memoryQuery,
-          assist: this.assist, onAssist: (value: boolean) => { this.assist = value; },
+          onExplore: (view: string, id: string) => this.explore(view, id),
+          onSummarize: (value: boolean) => { this.toggleMemory(true, true, value); },
           onClose: () => this.closePanel(),
           onToggle: (enabled: boolean, auto: boolean) => this.toggleMemory(enabled, auto),
           onWrite: (text: string, id: string): Promise<string> => this.writeManual(text, id),

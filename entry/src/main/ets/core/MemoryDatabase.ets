@@ -1,0 +1,419 @@
+import { relationalStore } from '@kit.ArkData';
+import { common } from '@kit.AbilityKit';
+import { fileIo as fs } from '@kit.CoreFileKit';
+import { Settings, Turn, Thread } from './Chat';
+import { Archive, loadArchive } from './Archive';
+import { readMemory, ProfileStorage } from './MemoryStore';
+import { MemoryScope, Note, normalizedNote } from './MemoryPolicy';
+import { validConnectionId } from './CredentialStore';
+import { restoreSearch } from './WebSearch';
+
+const SCHEMA: string[] = [
+  'CREATE TABLE IF NOT EXISTS app_state(k TEXT PRIMARY KEY,v TEXT NOT NULL)',
+  'CREATE TABLE IF NOT EXISTS conversations(id TEXT PRIMARY KEY,space TEXT,base TEXT,title TEXT,touched INTEGER,n INTEGER)',
+  'CREATE INDEX IF NOT EXISTS history_order ON conversations(space,touched DESC)',
+  'CREATE TABLE IF NOT EXISTS messages(mid TEXT PRIMARY KEY,thread TEXT,pos INTEGER,at INTEGER,body TEXT,pending INTEGER,UNIQUE(thread,pos))',
+  'CREATE INDEX IF NOT EXISTS backfill ON messages(pending,thread,pos)',
+  'CREATE TABLE IF NOT EXISTS memories(space TEXT PRIMARY KEY,doc TEXT NOT NULL)',
+  'CREATE TABLE IF NOT EXISTS episodes(mid TEXT PRIMARY KEY,space TEXT,thread TEXT,pos INTEGER,at INTEGER,topic TEXT,excerpt TEXT,digest TEXT DEFAULT \'\',embedding TEXT DEFAULT \'\')',
+  'CREATE INDEX IF NOT EXISTS activity ON episodes(space,at DESC)',
+  'CREATE INDEX IF NOT EXISTS timeline ON episodes(thread,pos DESC)',
+  'CREATE TABLE IF NOT EXISTS evidence(space TEXT,mid TEXT,topic TEXT,value TEXT,PRIMARY KEY(space,mid,topic,value))',
+  'CREATE INDEX IF NOT EXISTS support ON evidence(space,value)',
+  'CREATE TABLE IF NOT EXISTS search_index(space TEXT,term TEXT,mid TEXT,PRIMARY KEY(space,term,mid)) WITHOUT ROWID',
+  'CREATE INDEX IF NOT EXISTS terms_by_id ON search_index(mid)',
+  'CREATE TABLE IF NOT EXISTS memory_jobs(mid TEXT PRIMARY KEY,space TEXT,thread TEXT,tokens INTEGER,state INTEGER DEFAULT 0)',
+  'CREATE INDEX IF NOT EXISTS queue ON memory_jobs(space,state,thread)',
+  'CREATE TABLE IF NOT EXISTS memory_usage(id TEXT PRIMARY KEY,space TEXT,day TEXT,kind TEXT,estimate INTEGER,incoming INTEGER,outgoing INTEGER)',
+  'CREATE INDEX IF NOT EXISTS meter ON memory_usage(day,kind)',
+  'CREATE TABLE IF NOT EXISTS exclusions(space TEXT,term TEXT,PRIMARY KEY(space,term))'
+];
+
+export function memoryDay(time: number = Date.now()): string {
+  const d = new Date(time);
+  return d.getFullYear() + '-' + (d.getMonth() + 1).toString().padStart(2, '0') + '-' + d.getDate().toString().padStart(2, '0');
+}
+
+function diskTurn(raw: Turn, old: boolean): Turn {
+  const t = new Turn(raw.role, raw.content);
+  t.at = old ? 0 : raw.at;
+  t.mode = old ? (raw.search ? 'search' : 'legacy') : raw.mode;
+  if (raw.role === 'assistant') {
+    t.successful = raw.successful === true;
+    if (raw.search) {
+      t.search = restoreSearch(raw.search, t.content);
+    }
+    if (!old) {
+      t.recalled = raw.recalled;
+      t.noteIds = raw.noteIds;
+      t.cost = raw.cost;
+    }
+  }
+  return t;
+}
+
+// All access is scoped to an app-only, encrypted S3 RDB. Never store credentials here.
+export class MemoryDatabase implements ProfileStorage {
+  private db: relationalStore.RdbStore;
+  private depth: number = 0;
+  space: string = '';
+  warning: string = '';
+
+  constructor(db: relationalStore.RdbStore) {
+    this.db = db;
+  }
+
+  static async open(context: common.UIAbilityContext): Promise<MemoryDatabase> {
+    const config: relationalStore.StoreConfig = {
+      name: 'inkchat-v2.db', securityLevel: relationalStore.SecurityLevel.S3, encrypt: true
+    };
+    const db = await relationalStore.getRdbStore(context, config);
+    try {
+      for (let i = 0; i < SCHEMA.length; i++) {
+        await db.executeSql(SCHEMA[i]);
+      }
+      const result = new MemoryDatabase(db);
+      result.migrate(context.filesDir);
+      return result;
+    } catch {
+      await db.close();
+      throw new Error('Cannot initialize encrypted archive');
+    }
+  }
+
+  close(): void {
+    this.db.close().catch(() => {});
+  }
+
+  run(sql: string, args: relationalStore.ValueType[] = []): void {
+    this.db.executeSync(sql, args);
+  }
+
+  rows(sql: string, args: relationalStore.ValueType[] = []): string[][] {
+    const result = this.db.querySqlSync(sql, args);
+    const rows: string[][] = [];
+    try {
+      const size = result.columnCount;
+      while (result.goToNextRow()) {
+        const row: string[] = [];
+        for (let i = 0; i < size; i++) {
+          row.push(result.isColumnNull(i) ? '' : result.getString(i));
+        }
+        rows.push(row);
+      }
+    } finally {
+      result.close();
+    }
+    return rows;
+  }
+
+  first(sql: string, args: relationalStore.ValueType[] = []): string {
+    const result = this.rows(sql, args);
+    return result.length ? result[0][0] : '';
+  }
+
+  write(action: () => void): void {
+    if (this.depth) {
+      action();
+      return;
+    }
+    this.db.beginTransaction();
+    this.depth++;
+    try {
+      action();
+      this.db.commit();
+    } catch {
+      this.db.rollBack();
+      throw new Error('Local transaction failed');
+    } finally {
+      this.depth--;
+    }
+  }
+
+  private value(key: string): string {
+    return this.first('SELECT v FROM app_state WHERE k=?', [key]);
+  }
+
+  private put(key: string, value: string): void {
+    this.run('INSERT OR REPLACE INTO app_state(k,v) VALUES(?,?)', [key, value]);
+  }
+
+  private migrate(dir: string): void {
+    const version = this.value('schema');
+    if (version && version !== '2') {
+      throw new Error('Unsupported archive');
+    }
+    if (!version) {
+      const legacy = loadArchive(dir);
+      const old = readMemory(dir);
+      this.write(() => {
+        if (this.value('schema')) {
+          return;
+        }
+        old.scopes.forEach((s: MemoryScope) => {
+          // A v1 opt-in covered local preferences only, with no paid background requests.
+          if (s.enabled) {
+            s.summarize = false;
+          }
+          const doc = JSON.stringify(s);
+          this.run('INSERT INTO memories(space,doc) VALUES(?,?)', [s.base, doc]);
+          if (this.first('SELECT doc FROM memories WHERE space=?', [s.base]) !== doc) {
+            throw new Error('Profile mismatch');
+          }
+        });
+        legacy.threads.forEach((item: Thread, index: number) => {
+          if (!item.id || !item.base) {
+            throw new Error('Unscoped legacy conversation');
+          }
+          this.run('INSERT INTO conversations VALUES(?,?,?,?,?,?)',
+            [item.id, item.base, item.base, item.title, legacy.threads.length - index, item.turns.length]);
+          const oldTurns = item.turns;
+          for (let i = 0; i < oldTurns.length; i++) {
+            const t = diskTurn(oldTurns[i], true);
+            const pending = i > 0 && t.role === 'assistant' && !!t.successful && !t.search &&
+              oldTurns[i - 1].role === 'user';
+            this.insert(item.id, i, t, pending ? 1 : 0);
+          }
+          const check = this.readTurns(item.id, item.base);
+          if (check.length !== oldTurns.length || check.some((turn: Turn, n: number): boolean =>
+            JSON.stringify(turn) !== JSON.stringify(diskTurn(oldTurns[n], true)))) {
+            throw new Error('History mismatch');
+          }
+        });
+        this.settings(legacy.config, legacy.connectionId ?? '', legacy.resumeId ?? legacy.threads[0]?.id ?? '',
+          legacy.config.base);
+        if (Number(this.first('SELECT COUNT(*) FROM conversations')) !== legacy.threads.length ||
+          this.value('config') !== JSON.stringify(new Settings(legacy.config.base, legacy.config.model,
+            legacy.config.responses, legacy.config.stream))) {
+          throw new Error('Migration failed');
+        }
+        if (this.value('connection') !== (legacy.connectionId ?? '') ||
+          this.value('resume') !== (legacy.resumeId ?? legacy.threads[0]?.id ?? '')) {
+          throw new Error('Connection mismatch');
+        }
+        this.put('schema', '2');
+        this.put('cleanup', 'needed');
+      });
+    }
+    // A committed marker is authoritative even if cleanup was interrupted. Never import twice.
+    if (this.value('cleanup') === 'needed' && this.value('schema') === '2') {
+      this.archive();
+      try {
+        const names: string[] = ['memory-v1.json.tmp', 'inkchat.json.tmp', 'memory-v1.json', 'inkchat.json'];
+        names.forEach((name: string) => {
+          const path = dir + '/' + name;
+          if (fs.accessSync(path)) {
+            fs.unlinkSync(path);
+          }
+        });
+        this.put('cleanup', 'done');
+      } catch {
+        this.warning = '加密存档已生效。旧文件清理未完成，下次启动会重试。';
+      }
+    }
+  }
+
+  spacesFor(base: string): string[] {
+    const spaces: string[] = [base];
+    this.rows("SELECT v FROM app_state WHERE substr(k,1,6)='space:' AND instr(v,?)=1 ORDER BY rowid",
+      [base + '#']).forEach((row: string[]) => { spaces.push(row[0]); });
+    return spaces;
+  }
+
+  scopeFor(base: string): string {
+    return this.value('active:' + base) || base;
+  }
+
+  archive(): Archive {
+    const a = new Archive();
+    a.config = JSON.parse(this.value('config')) as Settings;
+    a.resumeId = this.value('resume');
+    const id = this.value('connection');
+    if (validConnectionId(id)) {
+      a.connectionId = id;
+    }
+    this.space = this.scopeFor(a.config.base);
+    a.threads = this.history();
+    return a;
+  }
+
+  settings(config: Settings, id: string, resume: string, space: string): void {
+    this.write(() => {
+      this.put('config', JSON.stringify(new Settings(config.base, config.model, config.responses, config.stream)));
+      this.put('connection', validConnectionId(id) ? id : '');
+      this.put('resume', resume);
+      this.put('active:' + config.base, space);
+      if (space !== config.base) {
+        this.run('INSERT OR IGNORE INTO app_state VALUES(?,?)', ['space:' + space, space]);
+      }
+    });
+    this.space = space;
+  }
+
+  history(): Thread[] {
+    return this.rows('SELECT id,base,title,n FROM conversations WHERE space=? ORDER BY touched DESC,rowid DESC',
+      [this.space]).map((row: string[]): Thread => {
+      const item = new Thread();
+      item.id = row[0];
+      item.base = row[1];
+      item.space = this.space;
+      item.title = row[2];
+      item.count = Number(row[3]);
+      return item;
+    });
+  }
+
+  readTurns(thread: string, space: string = this.space): Turn[] {
+    return this.rows('SELECT body FROM messages WHERE thread=? AND EXISTS ' +
+      '(SELECT 1 FROM conversations WHERE id=? AND space=?) ORDER BY pos', [thread, thread, space])
+      .map((row: string[]): Turn => JSON.parse(row[0]) as Turn);
+  }
+
+  pair(mid: string): Turn[] {
+    return this.rows('SELECT m.body FROM episodes e JOIN messages m ON m.thread=e.thread AND m.pos BETWEEN e.pos AND e.pos+1 ' +
+      'WHERE e.mid=? AND e.space=? ORDER BY m.pos', [mid, this.space])
+      .map((row: string[]): Turn => JSON.parse(row[0]) as Turn);
+  }
+
+  private insert(id: string, pos: number, turn: Turn, pending: number): void {
+    this.run('INSERT INTO messages VALUES(?,?,?,?,?,?)',
+      [id + '/' + pos, id, pos, turn.at ?? 0, JSON.stringify(turn), pending]);
+  }
+
+  append(t: Thread): void {
+    this.write(() => {
+      const saved = this.rows('SELECT space,n FROM conversations WHERE id=?', [t.id]);
+      if (saved.length && saved[0][0] !== this.space) {
+        throw new Error('Wrong account');
+      }
+      const count = saved.length ? Number(saved[0][1]) : 0;
+      if (count > t.turns.length) {
+        throw new Error('Stale conversation');
+      }
+      this.run('INSERT OR REPLACE INTO conversations VALUES(?,?,?,?,?,?)',
+        [t.id, this.space, t.base, t.title, Date.now(), t.turns.length]);
+      for (let i = count; i < t.turns.length; i++) {
+        const turn = diskTurn(t.turns[i], false);
+        this.insert(t.id, i, turn, turn.mode === 'ordinary' && turn.successful === true ? 2 : 0);
+      }
+      this.put('resume', t.id);
+    });
+  }
+
+  loadProfile(base: string): MemoryScope {
+    const scope = new MemoryScope();
+    scope.base = base;
+    const raw = this.first('SELECT doc FROM memories WHERE space=?', [this.space]);
+    if (raw) {
+      const entry = JSON.parse(raw) as MemoryScope;
+      if (entry.base !== base) {
+        throw new Error('Profile mismatch');
+      }
+      return entry;
+    }
+    return scope;
+  }
+
+  saveProfile(scope: MemoryScope): void {
+    this.write(() => {
+      if (!scope.enabled || !scope.automatic || !scope.summarize) {
+        this.run('DELETE FROM memory_jobs WHERE space=? AND state=0', [this.space]);
+      }
+      this.run('INSERT OR REPLACE INTO memories(space,doc) VALUES(?,?)', [this.space, JSON.stringify(scope)]);
+    });
+  }
+
+  private eraseEvidence(mid: string): void {
+    this.run('DELETE FROM search_index WHERE mid=?', [mid]);
+    this.run('DELETE FROM memory_jobs WHERE mid=?', [mid]);
+    this.run('DELETE FROM evidence WHERE space=? AND mid=?', [this.space, mid]);
+    this.run('DELETE FROM episodes WHERE space=? AND mid=?', [this.space, mid]);
+  }
+
+  prune(base: string): void {
+    const scope = this.loadProfile(base);
+    const previous = scope.notes.length;
+    scope.notes = scope.notes.filter((note: Note): boolean => {
+      if (!note.linked || note.source !== 'auto') {
+        return true;
+      }
+      const count = this.first('SELECT count(DISTINCT thread) FROM episodes WHERE space=? AND mid IN ' +
+        '(SELECT mid FROM evidence WHERE space=? AND value=?)', [this.space, this.space, normalizedNote(note.text)]);
+      return Number(count) >= (note.inferred ? 3 : 1);
+    });
+    if (scope.notes.length !== previous) {
+      this.saveProfile(scope);
+    }
+  }
+
+  deleteThread(id: string, base: string): void {
+    this.write(() => {
+      if (!this.first('SELECT id FROM conversations WHERE id=? AND space=?', [id, this.space])) {
+        throw new Error('Wrong account');
+      }
+      this.run('DELETE FROM search_index WHERE mid IN (SELECT mid FROM episodes WHERE thread=?)', [id]);
+      this.run('DELETE FROM evidence WHERE mid IN (SELECT mid FROM episodes WHERE thread=?)', [id]);
+      this.run('DELETE FROM memory_jobs WHERE thread=?', [id]);
+      this.run('DELETE FROM episodes WHERE thread=?', [id]);
+      this.run('DELETE FROM messages WHERE thread=?', [id]);
+      this.run('DELETE FROM conversations WHERE id=?', [id]);
+      if (this.value('resume') === id) {
+        this.put('resume', '');
+      }
+      this.prune(base);
+    });
+  }
+
+  hide(mid: string, base: string): void {
+    this.write(() => {
+      if (!this.first('SELECT mid FROM episodes WHERE mid=? AND space=?', [mid, this.space])) {
+        return;
+      }
+      const row = this.rows('SELECT thread,topic,excerpt FROM episodes WHERE mid=? AND space=?', [mid, this.space])[0];
+      this.eraseEvidence(mid);
+      // A topic copied from this message must not survive as another card's label or vector.
+      if (row[2].includes(row[1])) {
+        this.run("UPDATE episodes SET topic=substr(excerpt,1,16),embedding='' WHERE thread=? AND topic=? AND instr(excerpt,?)=0",
+          [row[0], row[1], row[1]]);
+      }
+      this.prune(base);
+    });
+  }
+
+  exclusions(): string[] {
+    return this.rows('SELECT term FROM exclusions WHERE space=?', [this.space]).map((r: string[]): string => r[0]);
+  }
+
+  suppress(note: Note): void {
+    const term = normalizedNote(note.text);
+    this.run('INSERT OR IGNORE INTO exclusions VALUES(?,?)', [this.space, term]);
+    const found = this.rows('SELECT mid FROM evidence WHERE space=? AND value=? UNION SELECT mid FROM episodes ' +
+      'WHERE space=? AND (instr(excerpt,?)>0 OR instr(digest,?)>0 OR instr(topic,?)>0)',
+      [this.space, term, this.space, note.text, note.text, note.text]);
+    found.forEach((row: string[]) => this.eraseEvidence(row[0]));
+  }
+
+  forget(base: string, note?: Note): void {
+    this.write(() => {
+      const scope = this.loadProfile(base);
+      if (!note) {
+        this.run('UPDATE messages SET pending=0 WHERE thread IN (SELECT id FROM conversations WHERE space=?)', [this.space]);
+        this.run('DELETE FROM search_index WHERE space=?', [this.space]);
+        this.run('DELETE FROM evidence WHERE space=?', [this.space]);
+        this.run('DELETE FROM episodes WHERE space=?', [this.space]);
+        this.run('DELETE FROM memory_jobs WHERE space=?', [this.space]);
+        this.run('DELETE FROM exclusions WHERE space=?', [this.space]);
+        scope.notes = [];
+      } else {
+        if (note.topic) {
+          this.rows('SELECT mid FROM evidence WHERE space=? AND topic=?', [this.space, note.topic])
+            .forEach((row: string[]) => this.eraseEvidence(row[0]));
+        }
+        this.suppress(note);
+        scope.notes = scope.notes.filter((n: Note): boolean => n.id !== note.id);
+      }
+      this.saveProfile(scope);
+      this.prune(base);
+    });
+  }
+}

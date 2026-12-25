@@ -42,6 +42,7 @@ credentials.json
 # User data / diagnostic exports
 inkchat.json*
 memory-v1.json*
+inkchat-v2.db*
 *.hprof
 *.heapsnapshot
 *.trace

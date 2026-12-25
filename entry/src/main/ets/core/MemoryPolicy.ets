@@ -5,6 +5,8 @@ export class Note {
   text: string = '';
   topic: string = '';
   source: string = 'manual';
+  linked?: boolean;
+  inferred?: boolean;
   pinned: boolean = false;
   createdAt: number = 0;
   updatedAt: number = 0;
@@ -14,6 +16,7 @@ export class MemoryScope {
   base: string = '';
   enabled: boolean = false;
   automatic: boolean = true;
+  summarize: boolean = true;
   notes: Note[] = [];
 }
 
@@ -145,11 +148,24 @@ const USUAL_LANGUAGE = new RegExp('^(?:我(?:(?:平时|平常|日常|一般|通�
 const CODE_PREFERENCE = new RegExp('^(?:我希望你|我喜欢|请)?(?:以后|今后|从现在起|默认)(?:你)?(?:讲算法|解释算法|算法示例|算法题|代码|写代码|示例代码|代码示例|代码例子|编程|编程示例|举例)(?:时|的时候)?(?:请|都|优先|尽量|只|默认|改)*(?:用|使用)\\s*' +
   PROGRAMMING_LANGUAGE + '(?:\\s*(?:举例|写|解释|示范|编写))?$', 'i');
 
+const ALGORITHM_EXAMPLES = new RegExp('^(?:讲|解释|学习)算法(?:时|的时候)?[，,]?我(?:更)?(?:希望|喜欢|想)(?:看到|看|用)\\s*' +
+  PROGRAMMING_LANGUAGE + '\\s*(?:的)?(?:代码|例子|示例)$', 'i');
+
 function automaticTopic(raw: string): string {
   const text = raw.replace(/^我(?:以后|今后)(?:都)?希望你/, '以后')
     .replace(/^(?:以后|今后)我希望你/, '以后')
     .replace(/^我希望你?(以后|今后)能?/, '以后')
     .replace(/^我更(喜欢|习惯|偏好)/, '我$1');
+  if (ALGORITHM_EXAMPLES.test(text)) {
+    return 'algorithm.language';
+  }
+  if (/^我学的是[\u4e00-\u9fa5A-Za-z]{2,14}(?:工程|专业|科学|学|设计|技术)$/.test(text)) {
+    return 'profile.study';
+  }
+  if (/^(?:以后|今后|默认)?(?:讲|解释|介绍)(?:新)?概念(?:时|的时候)?[，,]?我(?:都|更)?(?:喜欢|希望|习惯)先(?:看|举|给)(?:一个|个)?(?:小)?例子(?:再(?:解释|总结))?$/.test(text) ||
+    /^(?:以后|今后|默认)(?:讲|解释|介绍)(?:新)?概念(?:时|的时候)?(?:请|都)?先举例(?:再(?:解释|总结))?$/.test(text)) {
+    return 'concept.example';
+  }
   if (USUAL_LANGUAGE.test(text)) {
     return 'profile.language';
   }
@@ -255,9 +271,13 @@ class QuestionTopics {
   algorithm: boolean;
   code: boolean;
   study: boolean;
+  concept: boolean;
+  personal: boolean;
   words: Set<string> = new Set<string>();
 
   constructor(text: string) {
+    this.concept = /概念|解释|讲讲|介绍|什么是|是什么|原理|怎么理解/.test(text);
+    this.personal = /我喜欢什么|我的爱好|我的兴趣|我的习惯|我的偏好|我是谁|我的个人资料/.test(text);
     this.algorithm = /算法|二分查找|二分法|动态规划|递归|排序|链表|搜索树|复杂度|图论|leetcode|快排|哈希表|贪心|最短路径|背包|\bdfs\b|\bbfs\b|讲讲二分/i.test(text);
     this.code = this.algorithm || /代码|编程|开发|程序|函数|脚本|调试|python|java|typescript|arkts|rust|golang|c\+\+|sql/i.test(text);
     this.study = this.code || /专业|学业|学习|课程|大学|求职|实习|职业/.test(text);
@@ -281,6 +301,12 @@ class QuestionTopics {
 function relevance(note: Note, question: QuestionTopics): number {
   if (note.pinned) {
     return 100;
+  }
+  if (note.topic === 'concept.example') {
+    return question.concept ? 75 : 0;
+  }
+  if (question.personal && (note.topic.startsWith('profile.') || /^我(?:平时|特别|一直|很)?(?:喜欢|爱好是|热爱|经常)/.test(note.text))) {
+    return 70;
   }
   if (note.topic.startsWith('answer.') || note.topic === 'profile.name') {
     return 80;

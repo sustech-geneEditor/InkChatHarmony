@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { stripTypeScriptTypes } from 'node:module';
 import { fileURLToPath } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 
 const root = fileURLToPath(new URL('../entry/src/main/ets/', import.meta.url));
@@ -14,7 +15,7 @@ export const other = 'https://different.test/v1';
 export const fixture = 'unit-fixture-not-a-credential';
 const core = name => read('core/' + name).replace(/^import [^;]+;\s*/gm, '');
 const convert = source => stripTypeScriptTypes(source.replace(/^export /gm, ''), { mode:'strip' });
-export function runtime(ui = false) {
+export function runtime(ui = false, v2 = false) {
   const folder = mkdtempSync(join(tmpdir(), 'ink-memory-'));
   const path = join(folder, 'memory-v1.json');
   const archive = join(folder, 'inkchat.json');
@@ -83,7 +84,42 @@ export function runtime(ui = false) {
       catch (error) { state.lastIOError = [name, error.code || error.name]; throw error; }
     };
   }
+  let db;
+  const statements = new Map();
+  function stmt(sql) {
+    if (!statements.has(sql)) statements.set(sql,db.prepare(sql));
+    return statements.get(sql);
+  }
+  const relationalStore = {
+    SecurityLevel: { S3:3 },
+    async getRdbStore(_, options) {
+      state.options = options;
+      guard('openRdb');
+      db ??= new DatabaseSync(':memory:');
+      return {
+        async executeSql(sql){ db.exec(sql); },
+        executeSync(sql,args) {
+          if (state.sqlFail && sql.includes(state.sqlFail)) throw new Error('test write failure');
+          stmt(sql).run(...args);
+        },
+        querySqlSync(sql,args) {
+          const s = stmt(sql);
+          s.setReturnArrays(true);
+          const values = s.all(...args);
+          let i=-1;
+          return { columnCount: values[0]?.length ?? 0, goToNextRow:()=>++i < values.length,
+            isColumnNull:j=>values[i][j]===null, getString:j=>String(values[i][j]), close(){} };
+        },
+        beginTransaction(){db.exec('BEGIN')}, commit(){guard('commit');db.exec('COMMIT')},
+        rollBack(){db.exec('ROLLBACK')}, async close() {}
+      };
+    }
+  };
   const kit = {
+    relationalStore, intelligence:{ModelVersion:{BASIC_MODEL:1},async getTextEmbeddingModel(){
+      if(!state.embed) fault(801);
+      return {async loadModel(){},async releaseModel(){},getEmbedding:state.embed};
+    }},
     fs, canIUse:()=>asset.available!==false, deviceInfo: { sdkApiVersion: 26 },
     http: {
       RequestMethod: { POST:'POST' },
@@ -110,11 +146,12 @@ export function runtime(ui = false) {
       const decoder = new TextDecoder();
       return { decodeToString(bytes, options) { return decoder.decode(bytes, options); } };
     } } },
-    getContext: () => ({filesDir:folder, openLink: async url=>state.visits.push(url)}), Scroller: class { scrollEdge() {} },
+    getContext: () => ({filesDir:folder, openLink: async url=>state.visits.push(url)}), Scroller: class { scrollEdge() {} scrollToIndex(n) { state.pos=n; } },
     Edge: {Bottom:0}, AlertDialog: {show(cfg) { state.dialogs.push(cfg); } },
     promptAction: { showToast() {} }
   };
-  const names = ['MemoryProposals','WebSearch','Chat','CredentialStore','Snapshot','Archive','Transport','MemoryPolicy','MemoryStore'];
+  const names = ['MemoryProposals','WebSearch','Chat','CredentialStore','Snapshot','Archive','Transport','MemoryPolicy','MemoryStore',
+    'MemoryDatabase','MemoryLearner','LocalVectors','MemoryRetriever','MemorySummarizer','MemoryEngine'];
   const source = names.map(core).join('\n');
   const page = ui ? read('pages/Index').split('  @Builder')[0].replace(/^import [^;]+;\s*/gm, '')
     .replace(/@Entry\s*@Component\s*struct Index \{/, 'class Index {').replace(/@State /g,'') + '\n}' : '';
@@ -124,10 +161,17 @@ export function runtime(ui = false) {
   const api = 'Settings,Thread,Turn,Transport,bodyFor,ReplyReader,normalizeBase,Archive,saveArchive,loadArchive,' +
     'MemoryStore,Note,MemoryScope,ChangeSet,Suggestion,automaticNotes,explicitNotes,localAction,selectMemory,' +
     'noteError,characterCount,normalizedNote,MemoryRef,matchesNote,SearchInfo,SearchReader,publicHost,searchSpans,' +
-    'restoreSearch,searchLabel,CredentialStore,validConnectionId,endpoint' + (ui ? ',Index,MemoryPanel':'');
+    'restoreSearch,searchLabel,CredentialStore,validConnectionId,endpoint,MemoryDatabase,MemoryLearner,' +
+    'LocalVectors,MemoryEngine,MemorySummarizer,MemoryRetriever,RecallPlan,tokenEstimate,recallSafe,memoryDay' + (ui ? ',Index,MemoryPanel':'');
   const init = new Function(...Object.keys(kit), convert(source + '\n' + page + '\n' + panel) + '\nreturn {' + api + '};');
   const classes = init(...Object.values(kit));
   if (ui) {
+    // Keep the 1.x JSON compatibility suite separate from the real async 2.x startup path.
+    if (!v2) classes.Index.prototype.aboutToAppear = function () {
+      this.directory = folder;
+      try { this.openArchive(classes.loadArchive(folder)); }
+      catch { this.directory='';this.diskWarning='无法读取存档。为保护旧记录，本次不会保存更改。'; }
+    };
     classes.Index.prototype.getUIContext = () => ({
       getHostContext: kit.getContext, showAlertDialog: kit.AlertDialog.show
     });
@@ -143,7 +187,7 @@ export function runtime(ui = false) {
       db.bind(url, consent);
       return db;
     },
-    cleanup() { rmSync(folder, { recursive:true, force:true }); }
+    cleanup() { db?.close(); rmSync(folder, { recursive:true, force:true }); }
   });
 }
 

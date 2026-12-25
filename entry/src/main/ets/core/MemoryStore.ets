@@ -3,7 +3,12 @@ import { normalizeBase } from './Chat';
 import { Note, MemoryScope, Suggestion, noteError, normalizedNote, classifyNote, MemoryRef,
   SelectedMemory, selectMemory, automaticNotes, canPropose, checkedQuotes } from './MemoryPolicy';
 
-class MemoryFile {
+export interface ProfileStorage {
+  loadProfile(base: string): MemoryScope;
+  saveProfile(scope: MemoryScope): void;
+}
+
+export class MemoryFile {
   schemaVersion: number = 1;
   revision: number = 0;
   scopes: MemoryScope[] = [];
@@ -44,6 +49,8 @@ function copyNote(item: Note): Note {
   snapshot.topic = item.topic;
   snapshot.pinned = item.pinned;
   snapshot.source = item.source;
+  snapshot.linked = item.linked;
+  snapshot.inferred = item.inferred;
   snapshot.createdAt = item.createdAt;
   snapshot.updatedAt = item.updatedAt;
   return snapshot;
@@ -54,11 +61,12 @@ function copyScope(item: MemoryScope): MemoryScope {
   scope.base = item.base;
   scope.enabled = item.enabled;
   scope.automatic = item.automatic;
+  scope.summarize = item.summarize !== false;
   scope.notes = item.notes.map((note: Note): Note => copyNote(note));
   return scope;
 }
 
-function readMemory(directory: string): MemoryFile {
+export function readMemory(directory: string): MemoryFile {
   const raw = readSnapshot(directory + '/memory-v1.json');
   if (raw === undefined) {
     return new MemoryFile();
@@ -100,6 +108,22 @@ function readMemory(directory: string): MemoryFile {
 // Work from copies. A failed commit leaves the active state and its version untouched.
 
 export class MemoryStore {
+  private storage?: ProfileStorage;
+  attach(storage: ProfileStorage, base: string, consent: boolean): void {
+    this.storage = storage;
+    this.file = new MemoryFile();
+    this.loaded = true;
+    this.warning = '';
+    this.bind(base, consent);
+  }
+
+  reload(): void {
+    if (this.storage && this.activeBase) {
+      this.file.scopes = [this.storage.loadProfile(this.activeBase)];
+      this.generation++;
+    }
+  }
+
   private directory: string = '';
   private file: MemoryFile = new MemoryFile();
   private generation: number = 0;
@@ -129,6 +153,7 @@ export class MemoryStore {
 
   bind(base: string, consent: boolean): void {
     this.activeBase = normalizeBase(base);
+    this.reload();
     this.allowed = consent || !this.hasNotes(this.activeBase);
     this.generation++;
   }
@@ -182,7 +207,11 @@ export class MemoryStore {
     data.scopes = this.file.scopes.filter((s: MemoryScope): boolean => s.base !== next.base);
     data.scopes.push(copyScope(next));
     try {
-      writeSnapshot(this.directory + '/memory-v1.json', JSON.stringify(data));
+      if (this.storage) {
+        this.storage.saveProfile(next);
+      } else {
+        writeSnapshot(this.directory + '/memory-v1.json', JSON.stringify(data));
+      }
       this.file = data;
       if (!next.notes.length) {
         this.allowed = true;
@@ -196,10 +225,13 @@ export class MemoryStore {
     }
   }
 
-  configure(enabled: boolean, automatic: boolean): boolean {
+  configure(enabled: boolean, automatic: boolean, summarize?: boolean): boolean {
     const scope = this.snapshot();
     scope.enabled = enabled;
     scope.automatic = automatic;
+    if (summarize !== undefined) {
+      scope.summarize = summarize;
+    }
     if (!this.commit(scope)) {
       return false;
     }
@@ -274,6 +306,8 @@ export class MemoryStore {
       after.text = text;
       after.updatedAt = time;
       after.source = source;
+      after.linked = !!this.storage && source === 'auto';
+      after.inferred = false;
       result.changes.push(new Change(after, previous ? copyNote(previous) : undefined));
     }
     if (result.changes.length === 0 && source !== 'auto') {

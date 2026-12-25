@@ -7,8 +7,8 @@ export struct MemoryPanel {
   @Prop paused: boolean;
   @Prop errorText: string;
   @Prop initialQuery: string;
-  @Prop assist: boolean;
-  onAssist: (value: boolean) => void = () => {};
+  onExplore: (view: string, id: string) => void = () => {};
+  onSummarize: (value: boolean) => void = () => {};
   onClose: () => void = () => {};
   onToggle: (enabled: boolean, auto: boolean) => void = () => {};
   onWrite: (text: string, id: string) => Promise<string> = () => Promise.resolve('');
@@ -67,7 +67,7 @@ export struct MemoryPanel {
     this.getUIContext().showAlertDialog({
       title: this.paused ? '允许当前连接使用已有记忆？' : '开启保存的记忆？',
       message: '普通对话会把选中的记忆发送给当前服务商。记忆保存在本机，可以随时编辑和删除。请确认服务地址和账号可信。' +
-        (this.scope.automatic ? '开启后会自动保存明确的长期偏好。' : ''),
+        (this.scope.automatic ? '会从普通新旧聊天中自动学习。智能整理开启时会将新增发言片段发送给当前模型，最多每天 3 次，可能收费。' : ''),
       primaryButton: { value: '取消', action: () => {} },
       secondaryButton: { value: '开启', action: () => this.onToggle(true, this.scope.automatic) }
     });
@@ -80,7 +80,7 @@ export struct MemoryPanel {
 
   private subtitle(n: Note): string {
     const date = new Date(n.updatedAt);
-    const label = n.source === 'manual' ? '手动' : (n.source === 'explicit' ? '你要求记住' : '自动');
+    const label = n.source === 'manual' ? '手动' : (n.source === 'explicit' ? '你要求记住' : (n.inferred ? '跨对话习惯' : '自动'));
     return (n.pinned ? '已置顶  ·  ' : '') + label + '  ·  ' + date.getFullYear() + '年' +
       (date.getMonth() + 1) + '月' + date.getDate() + '日';
   }
@@ -122,12 +122,12 @@ export struct MemoryPanel {
       Divider().color($r('app.color.launch_background'))
       this.Option('自动保存新记忆', this.scope.enabled && this.scope.automatic && !this.paused,
         this.ready && this.scope.enabled && !this.paused, () => this.onToggle(true, !this.scope.automatic))
-      Text('仅识别明确的长期偏好。关掉自动保存后，仍可说「记住……」。')
+      Text('从普通新旧聊天学习偏好、习惯和项目进展，无需逐条确认。关闭后仍可手动记住。')
         .fontSize(13).lineHeight(20).fontColor($r('app.color.secondary'))
       if (this.scope.enabled && this.scope.automatic && !this.paused) {
         Divider().color($r('app.color.launch_background'))
-        this.Option('模型建议 · 实验性', this.assist, true, () => this.onAssist(!this.assist))
-        Text('仅本次连接有效。服务需支持同轮返回正文和工具调用。建议由你确认，不额外发请求。')
+        this.Option('智能整理', this.scope.summarize, true, () => this.onSummarize(!this.scope.summarize))
+        Text('向当前模型发送新增发言片段，所有连接合计每天最多 3 次，可能收费。关闭后继续本机学习和检索。')
           .fontSize(13).lineHeight(20).fontColor($r('app.color.secondary'))
       }
     }.width('100%').padding(16).alignItems(HorizontalAlign.Start)
@@ -136,8 +136,24 @@ export struct MemoryPanel {
       Text('本次未沿用该地址的记忆。开启使用后才会参与聊天。')
         .fontSize(14).lineHeight(21).fontColor($r('app.color.secondary'))
     }
-    Text('记忆保存在本机。普通对话会将选中的内容发给当前服务，临时聊天不使用记忆。')
+    if (this.ready) {
+      Row({ space: 6 }) {
+        this.Link('最近动态', 'recent')
+        this.Link('项目与经历', 'projects')
+      }.width('100%')
+      Row({ space: 6 }) {
+        this.Link('搜索历史记忆', 'search')
+        this.Link('记忆用量', 'usage')
+      }.width('100%')
+    }
+    Text('记忆保存在本机。普通对话会将选中的内容发给当前服务，临时聊天与联网搜索不使用记忆。')
       .fontSize(14).lineHeight(21).fontColor($r('app.color.secondary'))
+  }
+
+  @Builder
+  Link(label: string, view: string) {
+    Button(label).fontSize(14).layoutWeight(1).height(42).fontColor($r('app.color.ink'))
+      .backgroundColor($r('app.color.surface')).onClick(() => this.onExplore(view, ''))
   }
 
   @Builder
@@ -148,7 +164,11 @@ export struct MemoryPanel {
       Row({ space: 6 }) {
         Button(item.pinned ? '取消置顶' : '置顶').fontSize(13).height(34).enabled(!this.paused)
           .backgroundColor($r('app.color.surface')).fontColor($r('app.color.ink')).onClick(() => this.onPin(item.id))
-        Button('编辑').fontSize(13).height(34).enabled(!this.paused)
+        if (item.linked) {
+          Button('依据').fontSize(13).height(34).fontColor($r('app.color.source'))
+            .backgroundColor(Color.Transparent).onClick(() => this.onExplore('evidence', item.id))
+        }
+        Button('纠正').fontSize(13).height(34).enabled(!this.paused)
           .backgroundColor($r('app.color.surface')).fontColor($r('app.color.ink')).onClick(() => this.edit(item.id, item.text))
         Blank()
         Button('删除').fontSize(13).height(34).backgroundColor(Color.Transparent)
@@ -161,7 +181,7 @@ export struct MemoryPanel {
   @Builder
   Library() {
     Row() {
-      Text('管理记忆  ' + this.scope.notes.length).fontSize(18).fontWeight(FontWeight.Medium)
+      Text('我的画像  ' + this.scope.notes.length).fontSize(18).fontWeight(FontWeight.Medium)
         .layoutWeight(1).fontColor($r('app.color.ink'))
       Button('＋ 添加').height(36).fontSize(14).enabled(this.ready && !this.paused)
         .backgroundColor($r('app.color.ink')).fontColor($r('app.color.launch_background'))
@@ -189,13 +209,13 @@ export struct MemoryPanel {
         Button('显示更多记忆').width('100%').height(42).backgroundColor($r('app.color.surface'))
           .fontColor($r('app.color.ink')).onClick(() => { this.shown += 20; })
       }
-      if (!this.query.trim()) {
-        Button('清空当前服务的记忆').width('100%').height(44).backgroundColor($r('app.color.surface'))
-          .fontColor($r('app.color.warning')).onClick(() => this.remove(''))
-      }
     } else {
-      Text('还没有保存记忆。开启后，试试说「记住我喜欢先看结论」。')
+      Text('还没有画像。开启自动保存后，日常聊天就能逐渐积累。')
         .fontSize(15).lineHeight(23).fontColor($r('app.color.secondary')).padding({ top: 10 })
+    }
+    if (this.ready && !this.query.trim()) {
+      Button('清空当前账号的全部记忆').width('100%').height(44).backgroundColor($r('app.color.surface'))
+        .fontColor($r('app.color.warning')).onClick(() => this.remove(''))
     }
   }
 

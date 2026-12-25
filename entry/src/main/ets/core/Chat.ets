@@ -17,6 +17,11 @@ export class Settings {
 }
 
 export class Turn {
+  at?: number;
+  mode?: string;
+  recalled?: string[];
+  noteIds?: string[];
+  cost?: number;
   role: string;
   content: string;
   successful?: boolean;
@@ -29,6 +34,8 @@ export class Turn {
 }
 
 export class Thread {
+  space?: string;
+  count?: number;
   id: string = Date.now().toString() + '-' + Math.floor(Math.random() * 1000000).toString();
   title: string = '新对话';
   turns: Turn[] = [];
@@ -64,6 +71,7 @@ interface ReasoningOptions {
 }
 
 interface ChatPayload {
+  max_completion_tokens?: number;
   tools?: ChatFunction[];
   reasoning_effort?: string;
   model: string;
@@ -72,6 +80,7 @@ interface ChatPayload {
 }
 
 interface ResponsesPayload {
+  max_output_tokens?: number;
   tools?: MemoryFunction[] | SearchTool[];
   tool_choice?: string;
   include?: string[];
@@ -84,8 +93,18 @@ interface ResponsesPayload {
   store: boolean;
 }
 
+// A local estimate, including punctuation and a conservative allowance for non-ASCII text.
+export function tokenEstimate(value: string): number {
+  let units = 0;
+  for (let i = 0; i < value.length; i++) {
+    const c = value.charCodeAt(i);
+    units += c > 127 ? 3 : (c <= 32 || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) ? 1 : 2);
+  }
+  return Math.ceil(units / 3);
+}
+
 export function bodyFor(config: Settings, turns: Turn[], context: string = '', propose: boolean = false,
-  search: boolean = false, minimal: boolean = false): string {
+  search: boolean = false, minimal: boolean = false, digest: boolean = false): string {
   // Reconstruct the wire representation rather than forwarding any UI metadata.
   const input: Turn[] = [];
   const current = turns[turns.length - 1];
@@ -95,13 +114,19 @@ export function bodyFor(config: Settings, turns: Turn[], context: string = '', p
   if (search && !config.responses) {
     throw new Error('Web search requires Responses');
   }
-  for (let i = turns.length - 2; !search && i > 0 && input.length < 40; i--) {
+  let remaining = 12000 - tokenEstimate(context) - (context ? 6 : 0);
+  for (let i = turns.length - 2; !digest && !search && i > 0 && input.length < 40; i--) {
     const answer = turns[i];
     const question = turns[i - 1];
     if (answer.role === 'assistant' && answer.successful === true && question.role === 'user') {
       const text = answer.search ? searchSpans(answer.content, answer.search)
         .map((span: SearchSpan): string => span.source < 0 ? span.text : '').join('')
         .replace(/https?:\/\/[^\s)）】]+/gi, '[网页]') : answer.content;
+      const cost = tokenEstimate(question.content) + tokenEstimate(text || '[网页来源]') + 12;
+      if (cost > remaining) {
+        break;
+      }
+      remaining -= cost;
       input.unshift(new Turn('user', question.content), new Turn('assistant', text || '[网页来源]'));
       i--;
     }
@@ -124,7 +149,10 @@ export function bodyFor(config: Settings, turns: Turn[], context: string = '', p
     } else if (propose) {
       payload.tools = [memoryFunction(true)];
     }
-    if (usesHighReasoning(config.model)) {
+    if (digest) {
+      payload.max_output_tokens = 512;
+      payload.reasoning = { effort: 'low' };
+    } else if (usesHighReasoning(config.model)) {
       payload.reasoning = { effort: 'high' };
     }
     return JSON.stringify(payload);
@@ -134,7 +162,10 @@ export function bodyFor(config: Settings, turns: Turn[], context: string = '', p
     const tool: ChatFunction = { type: 'function', function: memoryFunction(false) };
     payload.tools = [tool];
   }
-  if (usesHighReasoning(config.model)) {
+  if (digest) {
+    payload.max_completion_tokens = 512;
+    payload.reasoning_effort = 'low';
+  } else if (usesHighReasoning(config.model)) {
     payload.reasoning_effort = 'high';
   }
   return JSON.stringify(payload);
@@ -151,7 +182,15 @@ interface OutputItem {
   content?: ContentPart[];
 }
 
+interface WireUsage {
+  input_tokens?: number;
+  output_tokens?: number;
+  prompt_tokens?: number;
+  completion_tokens?: number;
+}
+
 interface Output {
+  usage?: WireUsage;
   status?: string;
   output?: OutputItem[];
   output_text?: string;
@@ -196,6 +235,8 @@ function responseText(data: Output): string {
 
 // Accept both JSON and SSE, regardless of what the provider did with stream=true.
 export class ReplyReader {
+  inputUsage: number = -1;
+  outputUsage: number = -1;
   text: string = '';
   issue: string = '';
   refused: boolean = false;
@@ -265,6 +306,17 @@ export class ReplyReader {
   private parse(value: string): void {
     try {
       const data = JSON.parse(value) as Packet;
+      const usage = data.response?.usage ?? data.usage;
+      if (usage) {
+        const incoming = usage.input_tokens ?? usage.prompt_tokens ?? -1;
+        const outgoing = usage.output_tokens ?? usage.completion_tokens ?? -1;
+        if (Number.isSafeInteger(incoming) && incoming >= 0) {
+          this.inputUsage = incoming;
+        }
+        if (Number.isSafeInteger(outgoing) && outgoing >= 0) {
+          this.outputUsage = outgoing;
+        }
+      }
       this.search?.accept(data as SearchPacket);
       this.proposals?.accept(data as ProposalPacket);
       if (data.type === 'response.refusal.delta' || data.type === 'response.refusal.done' ||

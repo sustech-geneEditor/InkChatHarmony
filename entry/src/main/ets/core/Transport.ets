@@ -24,6 +24,10 @@ export class Transport {
     return this.status;
   }
 
+  usage(): number[] {
+    return [this.reader.inputUsage, this.reader.outputUsage];
+  }
+
   searchInfo(text: string, key: string, stopped: boolean): SearchInfo | undefined {
     if (!this.reader.search) {
       return undefined;
@@ -48,7 +52,7 @@ export class Transport {
   }
 
   start(config: Settings, key: string, turns: Turn[], context: string = '', propose: boolean = false,
-    search: boolean = false, minimal: boolean = false): void {
+    search: boolean = false, minimal: boolean = false, digest: boolean = false): void {
     if (deviceInfo.sdkApiVersion < 23) {
       this.finish('当前系统无法禁用自动跳转，请升级至 API 23 或更高版本。');
       return;
@@ -74,7 +78,7 @@ export class Transport {
     const options: http.HttpRequestOptions = {
       method: http.RequestMethod.POST,
       header: headers,
-      extraData: bodyFor(config, turns, context, propose, search, minimal),
+      extraData: bodyFor(config, turns, context, propose, search, minimal, digest),
       usingCache: false,
       maxRedirects: 0,
       connectTimeout: 15000,
