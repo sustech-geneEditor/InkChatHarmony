@@ -4,6 +4,7 @@ import { Note, MemoryScope, Suggestion, noteError, normalizedNote, classifyNote,
   SelectedMemory, selectMemory, automaticNotes, canPropose, checkedQuotes } from './MemoryPolicy';
 
 export interface ProfileStorage {
+  hasData(): boolean;
   loadProfile(base: string): MemoryScope;
   saveProfile(scope: MemoryScope): void;
 }
@@ -47,6 +48,7 @@ function copyNote(item: Note): Note {
   snapshot.version = item.version;
   snapshot.text = item.text;
   snapshot.topic = item.topic;
+  snapshot.locked = item.locked;
   snapshot.pinned = item.pinned;
   snapshot.source = item.source;
   snapshot.linked = item.linked;
@@ -61,7 +63,8 @@ function copyScope(item: MemoryScope): MemoryScope {
   scope.base = item.base;
   scope.enabled = item.enabled;
   scope.automatic = item.automatic;
-  scope.summarize = item.summarize !== false;
+  scope.history = item.history !== false;
+  scope.instructions = item.instructions ?? '';
   scope.notes = item.notes.map((note: Note): Note => copyNote(note));
   return scope;
 }
@@ -160,7 +163,8 @@ export class MemoryStore {
 
   hasNotes(base: string): boolean {
     const scope = this.file.scopes.find((item: MemoryScope): boolean => item.base === base);
-    return scope !== undefined && scope.notes.length > 0;
+    return (scope !== undefined && (scope.notes.length > 0 || !!scope.instructions)) ||
+      (!!this.storage && this.activeBase === base && this.storage.hasData());
   }
 
   setTemporary(value: boolean): void {
@@ -213,7 +217,7 @@ export class MemoryStore {
         writeSnapshot(this.directory + '/memory-v1.json', JSON.stringify(data));
       }
       this.file = data;
-      if (!next.notes.length) {
+      if (!next.notes.length && !this.storage) {
         this.allowed = true;
       }
       this.generation++;
@@ -225,12 +229,18 @@ export class MemoryStore {
     }
   }
 
-  configure(enabled: boolean, automatic: boolean, summarize?: boolean): boolean {
+  instructions(value: string): boolean {
+    const scope = this.snapshot();
+    scope.instructions = value;
+    return this.allowed && this.commit(scope);
+  }
+
+  configure(enabled: boolean, automatic: boolean, history?: boolean): boolean {
     const scope = this.snapshot();
     scope.enabled = enabled;
     scope.automatic = automatic;
-    if (summarize !== undefined) {
-      scope.summarize = summarize;
+    if (history !== undefined) {
+      scope.history = history;
     }
     if (!this.commit(scope)) {
       return false;
@@ -291,7 +301,7 @@ export class MemoryStore {
       if (editId && topic && notes.some((n: Note): boolean => n.id !== editId && n.topic === topic)) {
         return this.fail(result, '已存在同类偏好，请编辑对应条目。');
       }
-      if (previous && !editId && (source === 'manual' || previous.source !== 'auto' ||
+      if (previous && !editId && (previous.pinned || previous.locked || source === 'manual' || previous.source !== 'auto' ||
         /[，,。；;].+/.test(previous.text) || /[不没]|改|换/.test(text))) {
         result.confirm = true;
       }

@@ -33,9 +33,7 @@
       <text x="49" y="125" font-size="16" fill="#207358">已联网搜索 · 2 个引用来源</text>
       <text x="26" y="160" font-size="18" fill="#172A23">可以先看版本说明 <tspan fill="#086A4A">[1]</tspan> 和开发指南 <tspan fill="#086A4A">[2]</tspan>。</text>
       <path d="M26 184h363" stroke="#DDEAE3"/>
-      <rect x="24" y="203" width="123" height="47" rx="22" fill="#15614D"/>
-      <text x="43" y="233" font-size="17" fill="#FFFFFF">联网搜索</text>
-      <text x="164" y="232" font-size="16" fill="#557367">仅本次 · 不附带记忆</text>
+      <text x="26" y="232" font-size="16" fill="#557367">按需联网 · 仅用公开检索词查资料</text>
     </g>
   </g>
 </svg>

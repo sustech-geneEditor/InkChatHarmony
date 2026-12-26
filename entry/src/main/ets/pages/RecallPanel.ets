@@ -19,7 +19,6 @@ export struct RecallPanel {
       case 'recent': return '最近动态 · 7 天';
       case 'projects': return '项目与经历';
       case 'search': return '搜索历史记忆';
-      case 'choose': return '想继续哪一段？';
       case 'usage': return '记忆用量';
       case 'evidence': return '画像依据';
       default: return '这次引用的记忆';
@@ -46,13 +45,11 @@ export struct RecallPanel {
   @Builder
   Statistics() {
     Column({ space: 6 }) {
-      this.Line('今日整理 · 所有连接', this.usage.calls + ' / 3 次')
-      this.Line('整理输入估算', this.usage.estimate + ' tokens')
-      this.Line('有用量回执的整理', this.usage.metered + ' 次')
-      this.Line('回执合计 · 输入 / 输出', this.usage.actualIn + ' / ' + this.usage.actualOut)
-      this.Line('当前账号 · 待整理', this.usage.pending + ' 轮')
-      this.Line('今日附带记忆估算', this.usage.context + ' tokens')
-      Text('普通回复只统计当前账号额外附带的记忆。整理按本地日期计次，失败与取消也占次数。估算仅供参考，费用以服务商账单为准。')
+      this.Line('今日附带或更新记忆', this.usage.calls + ' 次')
+      this.Line('工具查到记录', this.usage.reads + ' 次')
+      this.Line('成功写入', this.usage.writes + ' 条')
+      this.Line('目录和片段估算', this.usage.context + ' tokens')
+      Text('仅统计当前账号在对话中新增的记忆内容，不含重复发送、工具定义和模型回复。没有后台整理请求。费用以服务商账单为准。')
         .fontSize(14).lineHeight(22).fontColor($r('app.color.secondary')).padding(12)
       Text(this.usage.local).fontColor($r('app.color.source')).fontSize(14).padding(12)
     }.width('100%').alignItems(HorizontalAlign.Start).backgroundColor($r('app.color.surface')).borderRadius(16)
@@ -77,8 +74,6 @@ export struct RecallPanel {
           }.width('100%')
         } else if (this.view === 'refs') {
           Text('发送时约 ' + this.cost + ' tokens · 仅展示仍可查看的来源').fontSize(13).fontColor($r('app.color.secondary'))
-        } else if (this.view === 'choose') {
-          Text('选择后会携带该段背景发送问题。关闭可返回修改。').fontSize(14).fontColor($r('app.color.secondary'))
         }
         if (!this.cards.length) {
           Text('暂无可显示的记录。').fontSize(15).fontColor($r('app.color.secondary')).padding(24)
@@ -97,11 +92,11 @@ export struct RecallPanel {
                   Text(card.digest).fontSize(14).lineHeight(21).fontColor($r('app.color.secondary'))
                 }
                 Row() {
-                  Button(this.view === 'choose' ? '继续这段' : (card.thread ? '查看原文' : '管理画像'))
+                  Button(card.thread ? '查看原文' : '管理记忆')
                     .fontSize(14).height(36).fontColor($r('app.color.source')).backgroundColor(Color.Transparent)
                     .onClick(() => this.onOpen(card))
                   Blank()
-                  if (this.view !== 'choose' && card.thread) {
+                  if (card.thread) {
                     Button('忘记').fontSize(14).height(36).fontColor($r('app.color.warning'))
                       .backgroundColor(Color.Transparent).onClick(() => this.forget(card))
                   }

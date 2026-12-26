@@ -55,7 +55,7 @@ function oldFiles(x) {
   m.configure(true,true);
   m.apply(m.plan([new x.Suggestion('以后用中文回答','answer.language')],'manual'));
 }
-test('legacy migration verifies, removes JSON, restores profile and learns undated evidence locally',async t=>{
+test('legacy migration verifies, removes JSON, restores profile and waits for explicit thread import',async t=>{
   const {p,x,boot}=await setup(t,oldFiles);
   assert.deepEqual(x.options,{name:'inkchat-v2.db',securityLevel:3,encrypt:true});
   assert.equal(p.turns.length,2);
@@ -63,13 +63,17 @@ test('legacy migration verifies, removes JSON, restores profile and learns undat
   assert.equal(p.history[0].turns.length,0);
   assert.equal(x.exists(),false);
   assert.equal(x.exists(x.archive),false);
-  assert.equal(p.engine.backfill(8),1);
-  assert.equal(p.scope.notes.length,2);
+  assert.equal(p.engine.backfill(8),0);
+  assert.equal(p.scope.notes.length,1);
+  assert.equal(p.engine.book.recent()[0].content,'以后用中文回答');
+  assert.equal(p.engine.retriever.browse('projects','').length,0);
+  assert.equal(p.engine.importHistory(p.current,fixture),1);
+  assert.equal(p.engine.importHistory(p.current,fixture),0);
   assert.equal(p.engine.retriever.browse('recent','').length,0);
   assert.equal(p.engine.retriever.browse('projects','')[0].at,0);
   assert.equal(p.engine.summarizer.usage().pending,0);
   const reopened=await boot();
-  assert.equal(reopened.scope.notes.length,2);
+  assert.equal(reopened.scope.notes.length,1);
   assert.equal(reopened.engine.backfill(8),0);
   assert.equal(x.requests.length,0);
 });
@@ -176,12 +180,21 @@ test('correct, undo, forget and clear prevent stale retrieval and re-indexing',a
   assert.equal(q.scope.notes.length,0);
   assert.equal(q.engine.retriever.browse('projects','').length,0);
 });
-test('search, temporary, disabled, failed requests, credentials and opt-outs never enter memory',async t=>{
+test('only the user statement in a search is indexed, temporary, disabled, failed and private turns stay out',async t=>{
   const {p,x,ask}=await setup(t);
   await ask('我叫小星');
   p.newChat();
-  p.searchConsent=p.searchNext=true;
-  assert.equal((await ask('我叫小雨')).input.length,1);
+  p.draft='上网查一下小雨的定义';
+  await p.submit();
+  const web=x.requests.at(-1);
+  assert.equal(web.payload.tool_choice,'auto');
+  await deliver(web,JSON.stringify({output:[{type:'function_call',call_id:'rain',name:'search_web',
+    arguments:JSON.stringify({query:'小雨 降水量 定义'})}]}));
+  assert.deepEqual(x.requests.at(-1).payload.input,[{role:'user',content:'小雨 降水量 定义'}]);
+  await deliver(x.requests.at(-1), JSON.stringify({output:[{type:'web_search_call',status:'completed'},
+    {type:'message',content:[{type:'output_text',text:'降水定义'}]}]}));
+  await deliver(x.requests.at(-1),successful('需要进一步核实。'));
+  assert.ok(p.turns.at(-1).search.completed);
   p.enterTemporary();
   assert.equal((await ask('我叫小文')).input.length,1);
   p.leaveTemporary();x.dialogs.pop().secondaryButton.action();
@@ -191,70 +204,59 @@ test('search, temporary, disabled, failed requests, credentials and opt-outs nev
   p.draft='我叫未完成';await p.submit();p.active.stop();
   await ask('不要记住，我叫小鱼');
   await ask('我的验证码是 123456');
-  assert.equal(p.database.first('SELECT count(*) FROM episodes'),'1');
+  assert.equal(p.database.first('SELECT count(*) FROM episodes'),'2');
   assert.equal(p.scope.notes[0].text,'我叫小星');
   assert.equal(p.history.length,3);
   assert.equal(p.engine.summarizer.usage().pending,0);
 });
-test('yesterday, error details, source navigation and ambiguous continuation do not send until selected',async t=>{
+test('date-specific tool lookup, navigation and ambiguous continuation without a forced chooser',async t=>{
   const {p,x,ask}=await setup(t);
+  await p.toggleMemory(true,true,true);
   const d=new Date();d.setDate(d.getDate()-1);
   const h=new x.Thread();h.base=base;h.turns=pair(x,'墨聊安装失败，报错 9568320','需要签名',d.getTime());
   p.database.append(h);p.history=p.database.history();p.engine.backfill(10);
-  const answer=await ask('昨天我们聊了什么？');
-  assert.match(answer.input[0].content,/9568320/);
-  assert.match(answer.input[0].content,/需要签名/);
+  p.draft='昨天我们聊了什么？'; await p.submit();
+  const first=x.requests.at(-1);
+  assert.doesNotMatch(JSON.stringify(first.payload.input),/9568320/);
+  const history=query=>JSON.stringify({output:[{type:'function_call',name:'search_history',call_id:'h',
+    arguments:JSON.stringify({query,limit:4})}]});
+  await deliver(first,history('昨天'));
+  const output=x.requests.at(-1).payload.input.at(-1).output;
+  assert.match(output,/9568320/);assert.match(output,/需要签名/);
+  await deliver(x.requests.at(-1),successful());
   p.explore('refs','',p.turns[1]);assert.equal(p.cards[0].thread,h.id);
-  p.visitMemory(p.cards[0]);
-  assert.equal(p.turns[0].content,h.turns[0].content);
+  p.visitMemory(p.cards[0]);assert.equal(p.turns[0].content,h.turns[0].content);
   p.newChat();await ask('毕业论文暂定研究时间序列');
   p.newChat();p.draft='继续上次那个方案';await p.submit();
-  assert.equal(x.requests.length,2);assert.equal(p.view,'choose');
-  assert.ok(p.cards.length>=2);
-  const chosen=p.cards.find(c=>c.thread===h.id);
-  await p.submit(chosen.thread);
-  assert.equal(x.requests.length,3);
-  assert.match(x.requests[2].payload.input[0].content,/9568320/);
-  assert.doesNotMatch(x.requests[2].payload.input[0].content,/时间序列/);
+  assert.equal(p.panel,'');
+  await deliver(x.requests.at(-1),history('最近'));
+  const candidates=x.requests.at(-1).payload.input.at(-1).output;
+  assert.match(candidates,/9568320/);assert.match(candidates,/时间序列/);
+  await deliver(x.requests.at(-1),successful('是想继续墨聊，还是毕业论文？'));
+  assert.equal(p.turns.length,2);
 });
-test('daily reservations across cancellation, failure, restart and connections, verified quotes only',async t=>{
+test('no extra summarization requests across batches, restarts or spaces',async t=>{
   const {x,p,boot,connect,ask}=await setup(t);
-  async function batch(page) {
+  for (const q of [p,undefined]) {
+    const page=q || await boot();
+    if(!q) await connect(other);
     await page.toggleMemory(true,true,true);
     const n=x.requests.length;
-    for(let i=0;i<8;i++) await ask('墨聊决定采用离线路线，第'+i+'步');
-    assert.equal(x.requests.length-n,n===27?8:9);
-    return x.requests.at(-1);
+    for(let i=0;i<16;i++) await ask('墨聊决定采用离线路线，第'+i+'步');
+    assert.equal(x.requests.length-n,16);
+    assert.equal(page.database.first('SELECT COUNT(*) FROM memory_jobs'),'0');
+    assert.equal(page.database.first("SELECT COUNT(*) FROM memory_usage WHERE kind='digest'"),'0');
+    assert.equal(page.engine.retriever.card(page.current+'/0').digest,'');
   }
-  const digest=await batch(p);
-  assert.equal(digest.payload.max_output_tokens,512);
-  assert.equal(digest.payload.reasoning.effort,'low');
-  assert.equal(digest.payload.input.length,1);
-  assert.ok(x.tokenEstimate(digest.payload.input[0].content)<=2000);
-  const result=quote=>JSON.stringify({status:'completed',usage:{input_tokens:300,output_tokens:28},
-    output:[{type:'message',content:[{type:'output_text',text:JSON.stringify([{index:0,kind:'决策',quote}])}]}]});
-  await deliver(digest,result('采用离线路线'));
-  assert.equal(p.engine.retriever.card(p.current+'/0').digest,'决策 · 采用离线路线');
-  assert.equal(p.engine.summarizer.usage().actualIn,300);
-  await batch(p);p.onPageHide();
-  assert.equal(p.engine.summarizer.usage().calls,2);
-  const q=await boot();await connect(other);
-  const bad=await batch(q);
-  await deliver(bad,result('模型编造的内容'));
-  assert.ok(q.engine.summarizer.lastIssue);
-  assert.equal(q.engine.retriever.card(q.current+'/0').digest,'');
-  const r=await boot();
-  await batch(r);
-  assert.equal(r.engine.summarizer.usage().calls,3);
-  assert.equal(x.requests.length,35);
 });
 test('offline semantic matches complement keyword lookup and stay in the current space',async t=>{
   const {x,p,ask}=await setup(t);
   await ask('我明年计划去九寨沟徒步');
   p.newChat();
+  await p.toggleMemory(true,true,true);
   x.embed=async ()=>[1,0,0];
   await p.engine.vectors.fill(1);
-  const plan=await p.engine.prepare('旅行目的地选好了没？','',fixture,'');
+  const plan=await p.engine.prepare('旅行目的地选好了没？','',fixture,'',false);
   assert.match(plan.selected.context,/九寨沟/);
   assert.equal(x.requests.length,1);
 });
@@ -263,7 +265,7 @@ test('manual correction supersedes old evidence, never sent to summarize after d
   await p.toggleMemory(true,true,true);
   await ask('我叫小雨');
   const id=p.scope.notes[0].id;
-  assert.equal(p.engine.summarizer.usage().pending,1);
+  assert.equal(p.engine.summarizer.usage().pending,0);
   assert.equal(await p.writeManual('我叫小秋',id),'');
   await p.toggleMemory(true,true,false);
   assert.equal(p.engine.summarizer.usage().pending,0);
@@ -307,8 +309,8 @@ test('context budgets and 20-pair cap, metadata never on wire',async t=>{
   assert.ok(input.length<=42);
   assert.ok(input.slice(0,-1).reduce((a,b)=>a+x.tokenEstimate(b.content)+6,0)<=12000);
   assert.ok(input.every(m=>Object.keys(m).length===2));
-  for (const [q,n] of [['你好',300],['写代码',600],['我的专业',1000],['继续上次那个方案',1500],['昨天聊了什么',3000]]) {
+  for (const q of ['你好','写代码','我的专业','继续上次那个方案','昨天聊了什么']) {
     const plan=await p.engine.prepare(q,'',fixture,'');
-    assert.equal(plan.limit,n);assert.ok(plan.estimate<=n);
+    assert.equal(plan.limit,800);assert.ok(plan.estimate<=800);
   }
 });

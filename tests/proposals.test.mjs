@@ -33,7 +33,7 @@ function caseOf(title,fn) {
     try {
       p.aboutToAppear();
       p.settings(); p.inputBase=base; p.inputModel='gpt-6.3-astra';
-      p.inputKey=fixture; p.useResponses=true; p.saveSettings();
+      p.inputKey=fixture; p.useResponses=true; p.allowWeb=false; p.saveSettings();
       p.toggleMemory(true,true);
       await fn(t,p,(msg=text)=>{p.draft=msg;p.submit();return t.requests.at(-1);});
     } finally {p.aboutToDisappear(); t.cleanup();}

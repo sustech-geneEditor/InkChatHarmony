@@ -8,6 +8,7 @@ import { Archive, loadArchive } from './Archive';
 import { readMemory, ProfileStorage } from './MemoryStore';
 import { MemoryScope, Note, normalizedNote } from './MemoryPolicy';
 import { validConnectionId } from './CredentialStore';
+import { MemoryBook } from './MemoryBook';
 import { restoreSearch } from './WebSearch';
 
 const SCHEMA: string[] = [
@@ -28,6 +29,15 @@ const SCHEMA: string[] = [
   'CREATE INDEX IF NOT EXISTS queue ON memory_jobs(space,state,thread)',
   'CREATE TABLE IF NOT EXISTS memory_usage(id TEXT PRIMARY KEY,space TEXT,day TEXT,kind TEXT,estimate INTEGER,incoming INTEGER,outgoing INTEGER)',
   'CREATE INDEX IF NOT EXISTS meter ON memory_usage(day,kind)',
+  'CREATE TABLE IF NOT EXISTS memory_documents(space TEXT,id TEXT,version INTEGER,kind TEXT,title TEXT,pinned INTEGER,touched INTEGER,profile INTEGER,PRIMARY KEY(space,id))',
+  'CREATE INDEX IF NOT EXISTS memory_latest ON memory_documents(space,pinned DESC,touched DESC)',
+  'CREATE TABLE IF NOT EXISTS memory_items(space TEXT,id TEXT,body TEXT,PRIMARY KEY(space,id))',
+  'CREATE TABLE IF NOT EXISTS memory_revisions(space TEXT,id TEXT,version INTEGER,body TEXT,PRIMARY KEY(space,id,version))',
+  'CREATE TABLE IF NOT EXISTS memory_sources(space TEXT,id TEXT,version INTEGER,mid TEXT,PRIMARY KEY(space,id,version,mid))',
+  'CREATE INDEX IF NOT EXISTS memory_origins ON memory_sources(space,mid)',
+  'CREATE TABLE IF NOT EXISTS memory_terms(space TEXT,term TEXT,id TEXT,PRIMARY KEY(space,term,id)) WITHOUT ROWID',
+  'CREATE INDEX IF NOT EXISTS memory_vocab ON memory_terms(space,id)',
+  'CREATE TABLE IF NOT EXISTS memory_tombstones(space TEXT,mid TEXT,PRIMARY KEY(space,mid))',
   'CREATE TABLE IF NOT EXISTS exclusions(space TEXT,term TEXT,PRIMARY KEY(space,term))'
 ];
 
@@ -49,6 +59,8 @@ function diskTurn(raw: Turn, old: boolean): Turn {
       t.recalled = raw.recalled;
       t.noteIds = raw.noteIds;
       t.cost = raw.cost;
+      t.written = raw.written;
+      t.reads = raw.reads;
     }
   }
   return t;
@@ -239,12 +251,19 @@ export class MemoryDatabase implements ProfileStorage {
           throw new Error('Connection mismatch');
         }
         this.step = 34;
+        this.upgradeMemory();
         this.put('schema', '2');
         this.put('cleanup', 'needed');
       });
       if (this.value('schema') !== '2') {
         throw new Error('Archive not committed');
       }
+    }
+    if (!this.value('memorySchema')) {
+      await this.importVerified(() => this.upgradeMemory());
+    }
+    if (this.value('memorySchema') !== '3') {
+      throw new Error('Unsupported memory format');
     }
     // A committed marker is authoritative even if cleanup was interrupted. Never import twice.
     this.step = 35;
@@ -264,6 +283,28 @@ export class MemoryDatabase implements ProfileStorage {
         this.warning = '加密存档已生效。旧文件清理未完成，下次启动会重试。';
       }
     }
+  }
+
+  private upgradeMemory(): void {
+    // v2 lacks reliable deletion markers. Never backfill unindexed conversations on upgrade.
+    this.run('UPDATE messages SET pending=0 WHERE pending<>0');
+    this.run('DELETE FROM memory_jobs');
+    this.rows('SELECT space,doc FROM memories').forEach((row: string[]) => {
+      const scope = JSON.parse(row[1]) as MemoryScope;
+      this.space = row[0];
+      scope.summarize = false;
+      this.saveProfile(scope);
+      if (Number(this.first('SELECT COUNT(*) FROM memory_documents WHERE space=? AND profile=1', [this.space])) !== scope.notes.length) {
+        throw new Error('Incomplete memory upgrade');
+      }
+    });
+    this.space = '';
+    this.put('memorySchema', '3');
+  }
+
+  hasData(): boolean {
+    return !!this.first('SELECT 1 FROM memory_documents WHERE space=? LIMIT 1', [this.space]) ||
+      !!this.first('SELECT 1 FROM episodes WHERE space=? LIMIT 1', [this.space]);
   }
 
   spacesFor(base: string): string[] {
@@ -292,7 +333,11 @@ export class MemoryDatabase implements ProfileStorage {
 
   settings(config: Settings, id: string, resume: string, space: string): void {
     this.write(() => {
-      this.put('config', JSON.stringify(new Settings(config.base, config.model, config.responses, config.stream)));
+      const saved = new Settings(config.base, config.model, config.responses, config.stream);
+      if (typeof config.autoWeb === 'boolean') {
+        saved.autoWeb = config.autoWeb;
+      }
+      this.put('config', JSON.stringify(saved));
       this.put('connection', validConnectionId(id) ? id : '');
       this.put('resume', resume);
       this.put('active:' + config.base, space);
@@ -331,6 +376,18 @@ export class MemoryDatabase implements ProfileStorage {
   private insert(id: string, pos: number, turn: Turn, pending: number): void {
     this.run('INSERT INTO messages VALUES(?,?,?,?,?,?)',
       [id + '/' + pos, id, pos, turn.at ?? 0, JSON.stringify(turn), pending]);
+  }
+
+  markWrites(thread: string, pos: number, topics: string[]): void {
+    const id = thread + '/' + pos;
+    const raw = this.first('SELECT m.body FROM messages m JOIN conversations c ON m.thread=c.id WHERE c.space=? AND m.mid=?',
+      [this.space, id]);
+    const answer = JSON.parse(raw) as Turn;
+    if (answer.role !== 'assistant' || !answer.successful) {
+      throw new Error('Missing reply');
+    }
+    answer.written = (answer.written ?? []).concat(topics);
+    this.run('UPDATE messages SET body=? WHERE mid=?', [JSON.stringify(answer), id]);
   }
 
   append(t: Thread): void {
@@ -372,11 +429,27 @@ export class MemoryDatabase implements ProfileStorage {
       if (!scope.enabled || !scope.automatic || !scope.summarize) {
         this.run('DELETE FROM memory_jobs WHERE space=? AND state=0', [this.space]);
       }
+      new MemoryBook(this).sync(scope);
       this.run('INSERT OR REPLACE INTO memories(space,doc) VALUES(?,?)', [this.space, JSON.stringify(scope)]);
     });
   }
 
-  private eraseEvidence(mid: string): void {
+  eraseEvidence(mid: string, unlink: boolean = true): void {
+    if (unlink) {
+      new MemoryBook(this).detach([mid]);
+    }
+    const values = this.rows('SELECT value FROM evidence WHERE space=? AND mid=?', [this.space, mid]);
+    new MemoryBook(this).purgeLegacy(values.map((r: string[]): string => r[0]));
+    const row = this.rows('SELECT thread,topic,excerpt FROM episodes WHERE mid=? AND space=?', [mid, this.space])[0];
+    if (row && row[1] && row[2].includes(row[1])) {
+      // Remove vocabulary inherited from the forgotten topic, as well as the derived embedding.
+      this.run('DELETE FROM search_index WHERE space=? AND mid IN (SELECT mid FROM episodes ' +
+        'WHERE thread=? AND topic=? AND instr(excerpt,?)=0 AND instr(lower(excerpt),search_index.term)=0)',
+        [this.space, row[0], row[1], row[1]]);
+      this.run("UPDATE episodes SET topic=substr(excerpt,1,16),embedding='' WHERE thread=? AND topic=? AND instr(excerpt,?)=0",
+        [row[0], row[1], row[1]]);
+    }
+    this.run('INSERT OR IGNORE INTO memory_tombstones VALUES(?,?)', [this.space, mid]);
     this.run('DELETE FROM search_index WHERE mid=?', [mid]);
     this.run('DELETE FROM memory_jobs WHERE mid=?', [mid]);
     this.run('DELETE FROM evidence WHERE space=? AND mid=?', [this.space, mid]);
@@ -404,6 +477,13 @@ export class MemoryDatabase implements ProfileStorage {
       if (!this.first('SELECT id FROM conversations WHERE id=? AND space=?', [id, this.space])) {
         throw new Error('Wrong account');
       }
+      const book = new MemoryBook(this);
+      book.purgeLegacy(this.rows('SELECT DISTINCT value FROM evidence WHERE space=? AND mid IN ' +
+        '(SELECT mid FROM messages WHERE thread=?)', [this.space, id]).map((r: string[]): string => r[0]));
+      book.detach(this.rows('SELECT DISTINCT m.mid FROM messages m JOIN memory_sources s ON s.mid=m.mid WHERE s.space=? AND m.thread=?',
+        [this.space, id]).map((row: string[]): string => row[0]));
+      this.run('DELETE FROM memory_tombstones WHERE space=? AND mid IN (SELECT mid FROM messages WHERE thread=?)',
+        [this.space, id]);
       this.run('DELETE FROM search_index WHERE mid IN (SELECT mid FROM episodes WHERE thread=?)', [id]);
       this.run('DELETE FROM evidence WHERE mid IN (SELECT mid FROM episodes WHERE thread=?)', [id]);
       this.run('DELETE FROM memory_jobs WHERE thread=?', [id]);
@@ -422,13 +502,7 @@ export class MemoryDatabase implements ProfileStorage {
       if (!this.first('SELECT mid FROM episodes WHERE mid=? AND space=?', [mid, this.space])) {
         return;
       }
-      const row = this.rows('SELECT thread,topic,excerpt FROM episodes WHERE mid=? AND space=?', [mid, this.space])[0];
       this.eraseEvidence(mid);
-      // A topic copied from this message must not survive as another card's label or vector.
-      if (row[2].includes(row[1])) {
-        this.run("UPDATE episodes SET topic=substr(excerpt,1,16),embedding='' WHERE thread=? AND topic=? AND instr(excerpt,?)=0",
-          [row[0], row[1], row[1]]);
-      }
       this.prune(base);
     });
   }
@@ -439,7 +513,7 @@ export class MemoryDatabase implements ProfileStorage {
 
   suppress(note: Note): void {
     const term = normalizedNote(note.text);
-    this.run('INSERT OR IGNORE INTO exclusions VALUES(?,?)', [this.space, term]);
+    // New suppression markers contain opaque message IDs only, never the forgotten text.
     const found = this.rows('SELECT mid FROM evidence WHERE space=? AND value=? UNION SELECT mid FROM episodes ' +
       'WHERE space=? AND (instr(excerpt,?)>0 OR instr(digest,?)>0 OR instr(topic,?)>0)',
       [this.space, term, this.space, note.text, note.text, note.text]);
@@ -456,6 +530,10 @@ export class MemoryDatabase implements ProfileStorage {
         this.run('DELETE FROM episodes WHERE space=?', [this.space]);
         this.run('DELETE FROM memory_jobs WHERE space=?', [this.space]);
         this.run('DELETE FROM exclusions WHERE space=?', [this.space]);
+        new MemoryBook(this).clear();
+        this.run('INSERT OR IGNORE INTO memory_tombstones SELECT ?,m.mid FROM messages m JOIN conversations c ON m.thread=c.id WHERE c.space=?',
+          [this.space, this.space]);
+        scope.instructions = '';
         scope.notes = [];
       } else {
         if (note.topic) {

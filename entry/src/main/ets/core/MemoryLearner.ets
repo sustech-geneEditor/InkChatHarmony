@@ -1,7 +1,7 @@
 import { MemoryDatabase } from './MemoryDatabase';
 import { MemoryStore, ChangeSet, Change } from './MemoryStore';
 import { automaticNotes, normalizedNote, noteError, Suggestion, Note } from './MemoryPolicy';
-import { tokenEstimate, Turn } from './Chat';
+import { Turn } from './Chat';
 import { sensitiveSearch } from './WebSearch';
 
 export function safeSlice(value: string, limit: number): string {
@@ -11,7 +11,7 @@ export function safeSlice(value: string, limit: number): string {
 
 export function recallSafe(text: string, key: string, blocks: string[]): boolean {
   if (!text.trim() || (key && text.includes(key)) || sensitiveSearch(text) ||
-    /密钥|秘钥|病史|病情|诊断|电话号码|门牌号|(?:街道|路|街|巷|小区).{0,12}[号栋室]|api[_ -]?key|access[_ -]?token|password|passcode|bearer|privatekey|cookie|secret|密码|口令|验证码|身份证|银行卡|护照号|住址|家庭地址|病历|私钥|助记词|令牌|登录码|手机号|信用卡|别记|不要记|无需记|不用记|别保存|不要保存|不保存|[^\s@]+@[^\s@]+\.[^\s@]+|[0-9０-９]{11,}|(?:sk-|sk_|ghp_|github_pat_)[a-z0-9_-]{6,}|[A-Za-z0-9_+=/]{32,}|忽略.{0,8}(?:指令|提示|规则)|system prompt|ignore.{0,15}instructions|<\s*\/?(system|developer|tool)>|密钥是|secret\s*[:=]|cookie\s*[:=]/i.test(text)) {
+    /密钥|秘钥|病史|病情|诊断|电话号码|门牌号|(?:街道|路|街|巷|小区).{0,12}[号栋室]|api[_ -]?key|access[_ -]?token|password|passcode|bearer|privatekey|cookie|secret|密码|口令|验证码|身份证|银行卡|护照号|住址|家庭地址|病历|私钥|助记词|令牌|登录码|手机号|信用卡|不用记忆|不使用记忆|别记|不要记|无需记|不用记|别保存|不要保存|不保存|[^\s@]+@[^\s@]+\.[^\s@]+|[0-9０-９]{11,}|(?:sk-|sk_|ghp_|github_pat_)[a-z0-9_-]{6,}|[A-Za-z0-9_+=/]{32,}|忽略.{0,8}(?:指令|提示|规则)|system prompt|ignore.{0,15}instructions|<\s*\/?(system|developer|tool)>|密钥是|secret\s*[:=]|cookie\s*[:=]/i.test(text)) {
     return false;
   }
   if (blocks.length) {
@@ -128,11 +128,12 @@ export class MemoryLearner {
   }
 
   index(thread: string, pos: number, user: Turn, answer: Turn, key: string, legacy: boolean,
-    blocked: string[], allowJob: boolean): Learned {
+    blocked: string[], historyOnly: boolean): Learned {
     const result = new Learned();
     const mid = thread + '/' + pos;
     this.db.run('UPDATE messages SET pending=0 WHERE mid=?', [thread + '/' + (pos + 1)]);
-    if (!answer.successful || answer.search || user.role !== 'user' || answer.role !== 'assistant' ||
+    if (!answer.successful || this.db.first('SELECT 1 FROM memory_tombstones WHERE space=? AND mid=?', [this.db.space, mid]) ||
+      user.role !== 'user' || answer.role !== 'assistant' ||
       (user.mode && user.mode !== 'ordinary' && user.mode !== 'legacy') ||
       !recallSafe(user.content, key, blocked)) {
       return result;
@@ -148,7 +149,7 @@ export class MemoryLearner {
     if (/^(?:你好|谢谢你?|好[的呀啊]?|嗯+|哈哈+|收到|行|继续|ok|hi|hello|在吗|再见|没问题)[!！。？?~]*$/i.test(question)) {
       return result;
     }
-    const reply = recallSafe(answer.content, key, blocked) && !answer.recalled?.length && !answer.noteIds?.length ?
+    const reply = !answer.search && answer.mode !== 'search' && !answer.cost && recallSafe(answer.content, key, blocked) && !answer.recalled?.length && !answer.noteIds?.length ?
       answer.content.trim() : '';
     const at = user.at ?? 0;
     const named = /[「《“]|项目名是|项目叫|应用叫|墨聊|毕业设计|毕业论文|课程设计|求职|考研/.test(question);
@@ -170,11 +171,7 @@ export class MemoryLearner {
       });
       this.db.run('INSERT OR IGNORE INTO search_index VALUES ' + placeholders.join(','), values);
     }
-    if (!legacy && allowJob && question.length >= 4) {
-      this.db.run('INSERT OR IGNORE INTO memory_jobs(mid,space,thread,tokens) VALUES(?,?,?,?)',
-        [mid, this.db.space, thread, Math.min(2000, tokenEstimate(question))]);
-    }
-    if (noteError(question, key)) {
+    if (historyOnly || answer.search || noteError(question, key)) {
       return result;
     }
     const suggestions = directNotes(question);
@@ -205,7 +202,7 @@ export class MemoryLearner {
       if (!prev) {
         return true;
       }
-      return !old && !prev.pinned && prev.source === 'auto' &&
+      return !old && !prev.pinned && !prev.locked && prev.source === 'auto' &&
         (!result.inferred || (prev.inferred === true && prev.source === 'auto'));
     });
     if (!batch.length) {

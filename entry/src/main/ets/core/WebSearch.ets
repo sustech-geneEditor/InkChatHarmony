@@ -222,7 +222,7 @@ function addRanges(info: SearchInfo, notes: WebAnnotation[], part: string, offse
 
 export class SearchReader {
   active: boolean = false;
-  private confirmed: boolean = false;
+  confirmed: boolean = false;
   private failed: boolean = false;
   private items: Map<number, WebItem> = new Map<number, WebItem>();
   private notes: Map<string, WebAnnotation[]> = new Map<string, WebAnnotation[]>();
@@ -263,7 +263,7 @@ export class SearchReader {
     }
     if (outputIndex >= 0 && outputIndex < 128 && contentIndex >= 0 && contentIndex < 128 &&
       Number.isInteger(outputIndex) && Number.isInteger(contentIndex)) {
-      if (event === 'response.output_text.annotation.added' && packet.annotation) {
+      if (event === 'response.output_text.annotation.added' && packet.annotation?.type === 'url_citation') {
         const id = outputIndex.toString() + '/' + contentIndex;
         const list = this.notes.get(id) ?? [];
         if (list.length < 60) {
@@ -294,6 +294,20 @@ export class SearchReader {
         }
       });
     }
+  }
+
+  seen(): boolean {
+    if (this.active || this.notes.size > 0) {
+      return true;
+    }
+    let cited = false;
+    this.items.forEach((item: WebItem) => {
+      if (item.content?.some((part: WebPart): boolean =>
+        Array.isArray(part?.annotations) && part.annotations.some((a: WebAnnotation): boolean => a?.type === 'url_citation'))) {
+        cited = true;
+      }
+    });
+    return cited;
   }
 
   private ordered(): number[] {
@@ -403,7 +417,7 @@ export function searchSpans(text: string, info: SearchInfo): SearchSpan[] {
     }
     // Keep factual text intact when a provider marks a sentence instead of a link.
     const covered = text.slice(ref.start, ref.end);
-    const marker = /^(\[\d+\]|\(?\[[^\]\n]+\]\(https:\/\/[^)]+\)\)?|【\d+[^】]*】|https:\/\/\S+)$/.test(covered.trim());
+    const marker = /^(\[S?\d+\]|\(?\[[^\]\n]+\]\(https:\/\/[^)]+\)\)?|【\d+[^】]*】|https:\/\/\S+)$/.test(covered.trim());
     const before = text.slice(cursor, marker ? ref.start : ref.end);
     if (before) {
       parts.push(new SearchSpan(before));

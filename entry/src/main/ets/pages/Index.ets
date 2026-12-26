@@ -8,10 +8,14 @@ import { hasFormula } from '../core/Formula';
 import { SearchReply, SourcePanel } from './SearchReply';
 import { Archive, loadArchive, saveArchive } from '../core/Archive';
 import { Settings, Thread, Turn, endpoint, normalizeBase, usesHighReasoning } from '../core/Chat';
-import { Transport } from '../core/Transport';
+import { AgentRunner } from '../core/agent/AgentRunner';
+import { webPermission } from '../core/agent/ToolPolicy';
 import { MemoryScope, MemoryRef, Note, normalizedNote, Suggestion, classifyNote, explicitNotes, localAction, noteError } from '../core/MemoryPolicy';
 import { ChangeSet, MemoryStore, MemoryRequest } from '../core/MemoryStore';
 import { MemoryDatabase } from '../core/MemoryDatabase';
+import { Topic } from '../core/MemoryBook';
+import { recallSafe } from '../core/MemoryLearner';
+import { MemorySession, PendingTopic, skipMemory, skipSave } from '../core/tools/MemorySession';
 import { MemoryEngine } from '../core/MemoryEngine';
 import { MemoryUsage } from '../core/MemorySummarizer';
 import { RecallCard, RecallPlan } from '../core/MemoryRetriever';
@@ -50,13 +54,18 @@ struct Index {
   @State private vaultBusy: boolean = false;
   @State private vaultNotice: string = '';
   @State private orphaned: boolean = false;
-  @State private searchNext: boolean = false;
+  @State private showQueries: boolean = false;
+  @State private searches: string[] = [];
+  @State private allowWeb: boolean = true;
+  @State private webPaused: boolean = false;
+  private memoryPaused: boolean = false;
+  @State private memoryProgress: string = '';
+  @State private topics: Topic[] = [];
+  private ordinaryOnce: string = '';
   @State private searchProgress: string = '';
   @State private sourceList: SearchInfo = new SearchInfo();
   @State private searchFailure: string = '';
-  @State private searchMode: string = '';
   private searchedQuestion: string = '';
-  private searchConsent: boolean = false;
   private vault: CredentialStore = new CredentialStore();
   private lifecycle: number = 0;
   private hidden: boolean = false;
@@ -77,7 +86,7 @@ struct Index {
   private apiKey: string = '';
   private directory: string = '';
   private scroller: Scroller = new Scroller();
-  private active: Transport | undefined = undefined;
+  private active: AgentRunner | undefined = undefined;
   private scrollTimer: number = -1;
 
   private database?: MemoryDatabase;
@@ -228,6 +237,7 @@ struct Index {
     this.sourceList = new SearchInfo();
     this.allowSaved = false;
     this.memoryQuery = '';
+    this.topics = [];
     this.formError = '';
     this.panel = '';
     this.cards = [];
@@ -312,6 +322,7 @@ struct Index {
     this.inputModel = this.config.model;
     this.useResponses = this.config.responses;
     this.useStream = this.config.stream;
+    this.allowWeb = this.config.autoWeb !== false;
     this.inputKey = '';
     this.allowSaved = false;
     this.existingNotes = !this.temporary && this.memory.hasNotes(this.config.base);
@@ -432,7 +443,6 @@ struct Index {
     this.allowSaved = false;
     this.remember = false;
     this.assist = false;
-    this.searchConsent = false;
     this.resetSearch();
     this.memory.bind(this.config.base, false);
     this.resetBadges();
@@ -499,6 +509,7 @@ struct Index {
       return;
     }
     const config = new Settings(base, model, this.useResponses, this.useStream);
+    config.autoWeb = this.allowWeb;
     if (!base) {
       this.formError = '请填写 HTTPS 基础地址，不含请求端点、参数或用户信息。';
       return;
@@ -613,9 +624,10 @@ struct Index {
       this.apiKey = remember ? '' : nextKey;
       this.vaultNotice = '';
       this.inputKey = '';
-      if (freshIdentity || oldConfig.model !== model) {
+      this.webPaused = false;
+      this.memoryPaused = false;
+      if (freshIdentity || oldConfig.model !== model || config.autoWeb !== oldConfig.autoWeb || this.searchFailure) {
         this.assist = false;
-        this.searchConsent = false;
         this.resetSearch();
       }
       if (freshIdentity || !this.restoredConsent) {
@@ -661,41 +673,13 @@ struct Index {
   }
 
   private resetSearch(): void {
-    this.searchNext = false;
-    this.searchMode = '';
+    this.ordinaryOnce = '';
+    this.showQueries = false;
+    this.searches = [];
     this.searchProgress = '';
     this.searchFailure = '';
     this.searchedQuestion = '';
     this.sourceList = new SearchInfo();
-  }
-
-  private toggleSearch(): void {
-    if (this.vaultBusy || this.writing) {
-      return;
-    }
-    if (!this.config.responses) {
-      this.notice = '网页搜索需要支持该工具的 Responses 接口。请到「模型与连接」设置。';
-      return;
-    }
-    if (this.searchNext || this.searchConsent) {
-      this.searchNext = !this.searchNext;
-      this.searchMode = '';
-      this.notice = '';
-      return;
-    }
-    const epoch = this.lifecycle;
-    this.getUIContext().showAlertDialog({
-      title: '使用联网搜索？',
-      message: '本轮仅将当前问题交给模型服务商及其搜索服务，不附带历史和记忆。服务可能按调用和内容额外收费。请勿输入凭证和隐私。',
-      primaryButton: { value: '取消', action: () => {} },
-      secondaryButton: { value: '开启本次搜索', action: () => {
-        if (this.lifecycle === epoch && !this.writing && !this.hidden) {
-          this.searchConsent = true;
-          this.searchNext = true;
-          this.notice = '';
-        }
-      } }
-    });
   }
 
   private showSources(info: SearchInfo): void {
@@ -741,33 +725,9 @@ struct Index {
     if (!this.writing && !this.draft.trim() && this.searchedQuestion) {
       this.draft = this.searchedQuestion;
       this.resetSearch();
+      this.ordinaryOnce = this.draft;
       this.notice = '问题已放回输入框。再次发送将使用普通聊天。';
     }
-  }
-
-  private prepareSearchRetry(mode: string): void {
-    if (this.writing || this.hidden || !this.searchedQuestion || !this.searchConsent || this.draft.trim() ||
-      !this.config.responses || this.vaultBusy) {
-      return;
-    }
-    const epoch = this.lifecycle;
-    const question = this.searchedQuestion;
-    this.getUIContext().showAlertDialog({
-      title: mode === 'minimal' ? '用精简参数重新搜索？' : '改用非流式搜索？',
-      message: (mode === 'minimal' ? '本次不再限制工具调用次数，也不要求返回额外查阅列表，费用可能增加。' :
-        '本次会一次性接收完整回复，用来检查服务是否漏发了流式引用。') +
-        '只把问题放回输入框，点击发送才会再次请求和计费。',
-      primaryButton: { value: '取消', action: () => {} },
-      secondaryButton: { value: '放回输入框', action: () => {
-        if (this.lifecycle === epoch && !this.hidden && this.searchedQuestion === question && !this.draft.trim()) {
-          this.resetSearch();
-          this.draft = question;
-          this.searchMode = mode;
-          this.searchNext = true;
-          this.notice = '';
-        }
-      } }
-    });
   }
 
   private redact(text: string, partial: boolean = false, key: string = this.apiKey): string {
@@ -822,6 +782,16 @@ struct Index {
     this.paused = this.memory.paused();
     this.memoryReady = this.memory.available();
     this.memoryError = this.memory.warning;
+    if (this.panel === 'memory' && this.engine) {
+      try {
+        this.topics = this.engine.book.recent(-1);
+      } catch {
+        this.topics = [];
+        this.memoryError = '暂时无法读取记忆目录。';
+      }
+    } else {
+      this.topics = [];
+    }
   }
 
   private resetBadges(): void {
@@ -833,9 +803,30 @@ struct Index {
     if (this.temporary || this.writing) {
       return;
     }
-    this.refreshMemory();
     this.memoryQuery = query;
     this.panel = 'memory';
+    this.refreshMemory();
+    if (this.connectionId && !this.restoredConsent && this.paused && !this.vaultBusy) {
+      this.restoreMemoryAccess();
+    }
+  }
+
+  private async restoreMemoryAccess(): Promise<void> {
+    const epoch = this.lifecycle;
+    this.vaultBusy = true;
+    try {
+      const record = await this.vault.load(this.connectionId, this.config);
+      record.value = '';
+      if (!this.hidden && epoch === this.lifecycle && !this.temporary) {
+        this.memory.bind(this.config.base, record.consent);
+        this.restoredConsent = true;
+        this.refreshMemory();
+      }
+    } catch (error) {
+      this.memoryError = connectionError((error as BusinessError).code);
+    } finally {
+      this.vaultBusy = false;
+    }
   }
 
   private leaveTemporary(): void {
@@ -880,7 +871,7 @@ struct Index {
     this.refreshMemory();
   }
 
-  private async toggleMemory(enabled: boolean, automatic: boolean, summarize?: boolean): Promise<void> {
+  private async toggleMemory(enabled: boolean, automatic: boolean, history?: boolean): Promise<void> {
     if (this.hidden || this.vaultBusy || this.writing || this.temporary) {
       return;
     }
@@ -901,7 +892,7 @@ struct Index {
       }
     }
     this.engine?.cancel();
-    if (!this.memory.configure(enabled, automatic, summarize)) {
+    if (!this.memory.configure(enabled, automatic, history)) {
       this.refreshMemory();
       return;
     }
@@ -1021,7 +1012,7 @@ struct Index {
       this.refreshMemory();
       this.bottom();
     };
-    if (plan.confirm && !this.engine) {
+    if (plan.confirm) {
       this.getUIContext().showAlertDialog({
         title: '要更新这条记忆吗？', message: this.describeChange(plan),
         primaryButton: { value: '保持原样', action: () => {} },
@@ -1029,6 +1020,154 @@ struct Index {
       });
     } else {
       save();
+    }
+  }
+
+  private confirmTopics(proposals: PendingTopic[], thread: string, pos: number): void {
+    const epoch = this.lifecycle;
+    const db = this.database;
+    const engine = this.engine;
+    const space = db?.space;
+    const label = proposals.map((p: PendingTopic): string =>
+      '原来　' + (p.before?.content ?? '') + '\n改为　' + p.after.content).join('\n\n');
+    this.getUIContext().showAlertDialog({
+      title: '更新受保护的记忆？', message: label,
+      primaryButton: { value: '保持原样', action: () => {} },
+      secondaryButton: { value: '确认更新', action: () => {
+        if (!db || !engine || space !== db.space || this.current !== thread || epoch !== this.lifecycle ||
+          this.writing || this.hidden || !this.memory.enabled() || !this.memory.snapshot().automatic) {
+          return;
+        }
+        try {
+          const stamps: string[] = [];
+          db.write(() => {
+            proposals.forEach((p: PendingTopic) => {
+              if (!engine.retriever.card(p.after.mid)) {
+                throw new Error('Missing source');
+              }
+              engine.book.save(p.after, p.before?.version ?? 0, this.config.base);
+              stamps.push(p.after.id + ':' + p.after.version);
+            });
+            db.markWrites(thread, pos, stamps);
+            engine.summarizer.recordContext(0, 0, stamps.length);
+          });
+          this.turns = db.readTurns(thread);
+          this.memory.reload();
+          this.refreshMemory();
+          this.notice = '已更新记忆。';
+        } catch {
+          this.notice = '记忆或来源已发生变化，本次未保存。';
+        }
+      } }
+    });
+  }
+
+  private offerHistory(item: Thread): void {
+    const epoch = this.lifecycle;
+    this.getUIContext().showAlertDialog({
+      title: '将这段对话加入历史检索？',
+      message: '仅在本机索引可用的成功问答。敏感内容、已忘记和明确不保存的消息会跳过。今后相关短片段可能发给当前模型。',
+      primaryButton: { value: '取消', action: () => {} },
+      secondaryButton: { value: '加入', action: () => {
+        if (epoch === this.lifecycle && item.space === this.database?.space) {
+          this.changeTopic('import', new Topic(), item.id).then((error: string) => {
+            this.closePanel();
+            this.notice = error || this.notice;
+          });
+        }
+      } }
+    });
+  }
+
+  private async changeTopic(action: string, selected: Topic, text: string): Promise<string> {
+    const engine = this.engine;
+    const db = this.database;
+    if (!engine || !db || this.temporary || this.writing || this.hidden || this.vaultBusy || this.memory.paused()) {
+      return '请先允许当前连接使用记忆。';
+    }
+    const epoch = this.lifecycle;
+    const space = db.space;
+    let key = this.apiKey;
+    try {
+      if (this.connectionId && ['edit', 'instructions', 'import'].includes(action)) {
+        this.vaultBusy = true;
+        const record = await this.vault.load(this.connectionId, this.config);
+        key = record.value;
+        record.value = '';
+      }
+      if (epoch !== this.lifecycle || this.hidden || db.space !== space || this.writing) {
+        return '操作已取消。';
+      }
+      if (action === 'import') {
+        const count = engine.importHistory(text, key);
+        this.notice = '已加入 ' + count + ' 轮历史问答。';
+        return '';
+      }
+      if (action === 'instructions') {
+        if (text && (text.length > 360 || !recallSafe(text, key, []) || /[\u0000-\u0009\u200b-\u200f\u202a-\u202e]/.test(text))) {
+          return '请在 360 字内填写长期偏好，去掉凭证、隐私或控制字符。';
+        }
+        if (!this.memory.instructions(text)) {
+          return '未能保存长期指令。';
+        }
+      } else {
+        const d = engine.book.get(selected.id);
+        if (!d || d.version !== selected.version) {
+          return '条目已更新或删除，请重新打开。';
+        }
+        if (action === 'chat') {
+          this.newChat();
+          this.draft = '我们继续聊「' + d.title + '」。';
+          return '';
+        }
+        if (action === 'source') {
+          const c = engine.retriever.card(d.mid);
+          if (!c) {
+            return '原始记录已移除。';
+          }
+          this.visitMemory(c);
+          return '';
+        }
+        if (action === 'delete') {
+          engine.cancel();
+          engine.book.remove(d.id, d.version, this.config.base);
+        } else if (action === 'undo') {
+          const prior = engine.book.versions(d.id)[0];
+          if (!prior) {
+            return '没有更早的版本。';
+          }
+          engine.book.save(prior, d.version, this.config.base);
+        } else {
+          if (action === 'pin') {
+            d.pinned = !d.pinned;
+          } else if (action === 'lock') {
+            d.locked = !d.locked;
+          } else if (action === 'edit') {
+            if (!text || text.length > 320 || !recallSafe(text, key, []) || (d.profile && !!noteError(text, key))) {
+              return '请精简内容，并去掉凭证或隐私。';
+            }
+            d.content = text;
+            d.description = text.slice(0, 90);
+            d.evidence = '';
+            d.aliases = [];
+            d.mid = '';
+            d.source = 'manual';
+          } else {
+            return '未知操作。';
+          }
+          engine.book.save(d, selected.version, this.config.base);
+        }
+      }
+      this.memory.reload();
+      this.resetBadges();
+      this.refreshMemory();
+      engine.schedule();
+      return '';
+    } catch {
+      return '暂时无法完成，请检查连接和存储空间。';
+    } finally {
+      key = '';
+      this.vaultBusy = false;
     }
   }
 
@@ -1075,6 +1214,9 @@ struct Index {
   }
 
   private handleLocal(message: string, key: string): boolean {
+    if (skipSave(message) || skipMemory(message)) {
+      return false;
+    }
     const cmd = localAction(message);
     if (cmd.action === 'chat') {
       return false;
@@ -1137,12 +1279,19 @@ struct Index {
             this.cards.push(c);
           }
         });
+        if (source?.cost && !ids.length && !source.noteIds?.length && this.scope.instructions) {
+          const note = new RecallCard();
+          note.id = 'instructions';
+          note.topic = '长期指令';
+          note.excerpt = '这次附带了用户长期指令。可到记忆中心查看当前内容。';
+          this.cards.push(note);
+        }
         source?.noteIds?.forEach((stamp: string) => {
-          const note = this.scope.notes.find((n: Note): boolean => n.id + ':' + n.version === stamp);
+          const note = this.engine?.book.get(stamp.split(':')[0]);
           const card = new RecallCard();
           card.id = stamp;
-          card.topic = '我的画像';
-          card.excerpt = note?.text ?? '此记忆已更新或删除';
+          card.topic = note?.title ?? '记忆';
+          card.excerpt = note && note.id + ':' + note.version === stamp ? note.content : '此记忆已更新或删除';
           this.cards.push(card);
         });
       } else {
@@ -1155,14 +1304,16 @@ struct Index {
     }
   }
 
+  private openWritten(turn: Turn): void {
+    const items = turn.written ?? [];
+    const first = items.length === 1 ? this.engine?.book.get(items[0].split(':')[0]) : undefined;
+    this.openMemory(first?.title ?? '');
+  }
+
   private visitMemory(card: RecallCard): void {
-    if (this.view === 'choose') {
-      this.closePanel();
-      this.submit(card.thread);
-      return;
-    }
     if (!card.thread) {
-      this.openMemory();
+      const topic = this.engine?.book.get(card.id.split(':')[0]);
+      this.openMemory(topic?.title ?? '');
       return;
     }
     const thread = this.history.find((t: Thread): boolean => t.id === card.thread);
@@ -1196,18 +1347,8 @@ struct Index {
     if (this.hidden || this.vaultBusy || !this.draft.trim()) {
       return;
     }
-    const search = this.searchNext;
-    const searchMode = this.searchMode;
-    if (search && (!this.config.responses || !this.searchConsent)) {
-      this.notice = '请确认使用 Responses 联网搜索。';
-      return;
-    }
     const cmd = localAction(this.draft.trim());
-    if (search && cmd.action !== 'chat') {
-      this.notice = '记忆管理命令不会发给搜索服务。请先关闭联网搜索。';
-      return;
-    }
-    if (!search && (cmd.action === 'list' || cmd.action === 'forget')) {
+    if (!skipMemory(this.draft) && !skipSave(this.draft) && (cmd.action === 'list' || cmd.action === 'forget')) {
       this.handleLocal(this.draft.trim(), this.apiKey);
       return;
     }
@@ -1226,7 +1367,7 @@ struct Index {
         record.value = '';
         this.configured = true;
         this.vaultNotice = '';
-        if (!this.restoredConsent && !this.temporary && !search) {
+        if (!this.restoredConsent && !this.temporary) {
           this.memory.bind(this.config.base, record.consent);
           this.engine?.schedule();
           this.restoredConsent = true;
@@ -1240,7 +1381,7 @@ struct Index {
         this.vaultBusy = false;
       }
     }
-    if (!search && this.handleLocal(this.draft.trim(), key)) {
+    if (this.handleLocal(this.draft.trim(), key)) {
       return;
     }
     if (!key) {
@@ -1248,9 +1389,10 @@ struct Index {
       return;
     }
     const message = this.redact(this.draft.trim(), false, key);
-    if (search && (message !== this.draft.trim() || sensitiveSearch(message))) {
+    if ((this.config.responses && this.config.autoWeb !== false) &&
+      (message !== this.draft.trim() || sensitiveSearch(message))) {
       this.draft = '';
-      this.notice = '问题可能含有密钥或其他凭证，已阻止搜索。';
+      this.notice = '问题可能含有密钥或其他凭证，已阻止发送。';
       return;
     }
     const thread = this.history.find((item: Thread): boolean => item.id === this.current);
@@ -1258,19 +1400,27 @@ struct Index {
       this.notice = '为保护历史记录，请切回原来的接口地址或新建对话。';
       return;
     }
+    const permission = webPermission(message);
+    const enabled = this.config.responses && this.config.autoWeb !== false && !this.webPaused;
+    const webCapable = enabled && permission !== 'blocked' && (!this.temporary || permission === 'explicit') &&
+      cmd.action === 'chat' && message === this.draft.trim() && this.ordinaryOnce !== message;
+    if (permission === 'explicit' && !enabled && this.ordinaryOnce !== message && cmd.action === 'chat') {
+      this.notice = this.webPaused ? '服务拒绝过搜索请求，可保存连接设置后再试。' :
+        (this.config.responses ? '自动联网搜索已关闭。可在「模型与连接」中开启。' : '此连接不支持搜索，需使用 Responses。');
+      this.ordinaryOnce = message;
+      this.notice += ' 再点发送将不联网。';
+      return;
+    }
+    const memoryAllowed = !this.temporary && this.memory.enabled() && !skipMemory(message);
+    const agentMemory = !!this.engine && memoryAllowed && this.config.responses && !this.memoryPaused &&
+      this.ordinaryOnce !== message;
     let recall = new RecallPlan();
-    if (this.engine && !search && !this.temporary && this.memory.enabled()) {
+    if (this.engine && memoryAllowed) {
       const original = this.draft;
       this.vaultBusy = true;
       try {
-        recall = await this.engine.prepare(message, this.current, key, picked);
+        recall = await this.engine.prepare(message, this.current, key, picked, agentMemory);
         if (this.hidden || epoch !== this.lifecycle || original !== this.draft) {
-          return;
-        }
-        if (recall.choices.length) {
-          this.cards = recall.choices;
-          this.view = 'choose';
-          this.panel = 'recall';
           return;
         }
       } catch {
@@ -1281,32 +1431,29 @@ struct Index {
       }
     }
     this.resetSearch();
-    if (search) {
-      this.searchProgress = '正在请求联网搜索…';
+    if (webCapable) {
       this.searchedQuestion = message;
     }
     const question = new Turn('user', message);
     question.at = Date.now();
-    question.mode = search ? 'search' : (this.memory.enabled() && this.scope.automatic ? 'ordinary' : 'private');
+    question.mode = memoryAllowed && this.scope.automatic && !skipSave(message) ? 'ordinary' : 'private';
     this.turns = this.turns.concat([question]);
     this.draft = '';
     this.notice = '';
     this.partial = '';
     this.writing = true;
     this.commit();
-    const request = this.temporary || search || this.engine ? new MemoryRequest() :
-      this.memory.prepare(this.config.base, message, key, this.assist);
-    if (this.engine && recall.estimate) {
+    const request = !memoryAllowed || this.engine ? new MemoryRequest() :
+      this.memory.prepare(this.config.base, message, key, this.assist && !webCapable);
+    if (this.engine) {
       request.selected = recall.selected;
-      try {
-        this.engine.summarizer.recordContext(recall.estimate);
-      } catch {
-        this.diskWarning = '本次用量未记录。';
-      }
     }
     const serial = ++this.sequence;
     try {
-      const task: Transport = new Transport((fragment: string) => {
+      const blocks = agentMemory ? (this.database?.exclusions() ?? []) : [];
+      const tools = agentMemory && this.database ? new MemorySession(this.database, this.memory.snapshot(),
+        this.current, message, recall, (value: string): boolean => recallSafe(value, key, blocks)) : undefined;
+      const task: AgentRunner = new AgentRunner((fragment: string) => {
         if (serial !== this.sequence) {
           return;
         }
@@ -1320,50 +1467,71 @@ struct Index {
         this.partial = '';
         this.writing = false;
         this.searchProgress = '';
-        this.notice = issue;
+        this.memoryProgress = '';
+        this.searches = [];
+        this.showQueries = false;
+        this.notice = issue || task.warning;
         if (task.incompatible) {
           this.assist = false;
           this.notice = issue ? '服务不兼容记忆建议，已关闭。请手动重试，未自动重发。' :
             '服务返回的记忆建议格式异常，已关闭建议。';
         }
-        if (search && (issue || refused)) {
-          this.searchFailure = (task.searchCode() === 400 || task.searchCode() === 422) &&
-            searchMode !== 'minimal' ? 'rejected' : 'failed';
+        const usedWeb = task.usedWeb();
+        if (task.pauseMemory) {
+          this.memoryPaused = true;
+          this.notice += ' 当前连接已暂停记忆工具，保留本机目录。保存连接设置可恢复。';
+        }
+        if (task.pauseWeb) {
+          this.webPaused = true;
+          this.notice += ' 工具请求被拒绝，已暂停自动搜索。保存连接设置可恢复。';
+        }
+        if (!issue && !refused && !usedWeb && webCapable && permission === 'explicit') {
+          this.notice = '模型未调用搜索工具，本次回答未经联网核实。';
+        }
+        if (webCapable && (usedWeb || !tools || task.pauseWeb) && issue && issue !== '已停止生成。') {
+          this.searchFailure = 'failed';
         }
         if (result.trim()) {
           const answer = new Turn('assistant', this.redact(result, issue.length > 0, key));
           answer.successful = !issue && !refused;
           answer.at = Date.now();
-          answer.mode = question.mode;
+          answer.mode = usedWeb ? 'search' : question.mode;
           if (recall.estimate) {
             answer.cost = recall.estimate;
+            answer.reads = tools?.reads ?? 0;
             answer.recalled = recall.cards.map((c: RecallCard): string => c.id);
             answer.noteIds = recall.selected.refs.map((ref: MemoryRef): string => ref.id + ':' + ref.version);
           }
-          if (search) {
-            answer.search = task.searchInfo(answer.content, key, !!issue || refused);
+          if (usedWeb) {
+            answer.search = task.searchInfo(answer.content, !!issue || refused);
             if (answer.search?.interrupted) {
               answer.successful = false;
-            }
-            if (!this.searchFailure && (!answer.search?.completed || answer.search.interrupted ||
-              !answer.search.sources.some((s: SourceLink): boolean => s.cited))) {
-              this.searchFailure = this.config.stream && searchMode !== 'json' ? 'annotations' : 'failed';
             }
           }
           this.turns = this.turns.concat([answer]);
           this.commit();
-          if (!this.temporary && !search) {
+          if (!this.temporary && (this.engine || !usedWeb)) {
             const badge = new ReplyMemory();
             badge.index = this.turns.length - 1;
             badge.refs = request.selected.refs;
-            if (badge.refs.length > 0) {
+            if (!this.engine && badge.refs.length > 0) {
               this.badges = this.badges.concat([badge]);
             }
             try {
               if (this.engine) {
                 if (!this.hidden && epoch === this.lifecycle && this.history[0]?.id === this.current &&
                   this.history[0]?.count === this.turns.length) {
-                  this.recordChange(this.engine.learn(this.current, this.turns, this.config, key), badge);
+                  const plan = this.engine.learn(this.current, this.turns, this.config, key, tools);
+                  this.recordChange(plan, badge);
+                  if (tools?.written.length) {
+                    answer.written = tools.written.map((d: Topic): string => d.id + ':' + d.version);
+                    this.turns = this.turns.slice(0, -1).concat([answer]);
+                  }
+                  if (answer.successful && tools?.pending.length) {
+                    this.confirmTopics(tools.pending, this.current, badge.index);
+                  }
+                  this.engine.summarizer.recordContext(recall.estimate, tools?.reads ?? 0,
+                    (tools?.written.length ?? 0) + plan.changes.length);
                 }
               } else {
                 this.recordChange(this.memory.finish(request, !issue && !refused, key, task.quotes), badge);
@@ -1379,21 +1547,25 @@ struct Index {
         }
       });
       this.active = task;
-      task.searchStatus = (status: string) => {
-        if (serial === this.sequence && this.writing && search) {
+      task.searchStatus = (status: string, queries: string[]) => {
+        if (serial === this.sequence && this.writing && webCapable && !this.hidden) {
           this.searchProgress = status;
+          this.searches = queries;
+          this.bottom();
         }
       };
-      const transportConfig = search && searchMode === 'json' ?
-        new Settings(this.config.base, this.config.model, true, false) : this.config;
-      task.start(transportConfig, key, this.turns, request.selected.context, !!request.evidence,
-        search, searchMode === 'minimal');
+      task.memoryStatus = (value: string) => {
+        if (serial === this.sequence && this.writing && !this.hidden) {
+          this.memoryProgress = value;
+        }
+      };
+      task.start(this.config, key, this.turns, request.selected.context, !!request.evidence, webCapable, tools);
     } catch {
       key = '';
       this.searchProgress = '';
       this.active = undefined;
       this.writing = false;
-      if (search) {
+      if (webCapable) {
         this.searchFailure = 'failed';
       }
       this.notice = '网络请求未能启动，请检查配置。';
@@ -1491,8 +1663,13 @@ struct Index {
             } else {
               Column({ space: 6 }) {
                 this.ReplyDetails(index)
+                if (turn.written?.length && !this.temporary) {
+                  Button('已更新 ' + turn.written.length + ' 条记忆  ›').fontSize(13).height(32).enabled(!this.writing)
+                    .backgroundColor($r('app.color.surface')).fontColor($r('app.color.source'))
+                    .onClick(() => this.openWritten(turn))
+                }
                 if (turn.cost && !this.temporary) {
-                  Button('引用的记忆  ›').fontSize(13).height(32).enabled(!this.writing)
+                  Button(turn.reads ? '已查阅记忆  ›' : '已附带记忆目录  ›').fontSize(13).height(32).enabled(!this.writing)
                     .backgroundColor($r('app.color.surface')).fontColor($r('app.color.source'))
                     .onClick(() => this.explore('refs', '', turn))
                 }
@@ -1517,12 +1694,25 @@ struct Index {
         if (this.writing) {
           ListItem() {
             Column({ space: 6 }) {
-              if (this.searchProgress) {
-                Text(this.searchProgress).fontSize(13).fontColor($r('app.color.source')).width('100%')
+              if (this.memoryProgress) {
+                Text(this.memoryProgress).fontSize(13).fontColor($r('app.color.secondary'))
+              } else if (this.searchProgress) {
+                Row({ space: 8 }) {
+                  Text(this.searchProgress).fontSize(13).fontColor($r('app.color.source'))
+                  Text(this.showQueries ? '收起  ⌃' : this.searches.length + ' 次  ⌄').fontSize(12)
+                    .fontColor($r('app.color.secondary'))
+                }.height(36).accessibilityText(this.showQueries ? '收起检索词' : '展开检索词')
+                  .onClick(() => { this.showQueries = !this.showQueries })
+                if (this.showQueries) {
+                  ForEach(this.searches, (query: string, pos: number) => {
+                    Text((pos + 1) + ' · ' + query).fontSize(13).lineHeight(20)
+                      .fontColor($r('app.color.secondary')).width('100%')
+                  }, (q: string): string => q)
+                }
               }
               if (this.partial && hasFormula(this.partial)) {
                 FormulaReply({ content: this.partial })
-              } else if (this.partial || !this.searchProgress) {
+              } else if (this.partial || (!this.memoryProgress && !this.searchProgress)) {
                 Text(this.partial || '正在思考…').fontSize(16).lineHeight(26).fontColor($r('app.color.ink')).width('100%')
               }
             }.width('100%')
@@ -1541,28 +1731,12 @@ struct Index {
       if (this.diskWarning || this.vaultNotice || this.notice) {
         Text(this.diskWarning || this.vaultNotice || this.notice).fontSize(13).fontColor($r('app.color.warning')).padding({ left: 6, right: 6 })
       }
-      if (!this.writing) {
+      if (!this.writing && this.searchFailure && !this.draft.trim()) {
         Row({ space: 8 }) {
-          Button(this.searchNext ? '✓ 联网搜索 · 仅本次' : '◎ 联网搜索').fontSize(13).height(36)
-            .backgroundColor(this.searchNext ? $r('app.color.source') : $r('app.color.surface'))
-            .fontColor(this.searchNext ? $r('app.color.launch_background') : $r('app.color.ink'))
-            .onClick(() => this.toggleSearch())
-          if (this.searchNext) {
-            Text(this.searchMode === 'minimal' ? '精简参数 · 无调用上限' :
-              (this.searchMode === 'json' ? '非流式 · 仅发当前问题' : '仅发当前问题，不带历史和记忆'))
-              .fontSize(12).layoutWeight(1).fontColor($r('app.color.secondary'))
-          } else if (this.searchFailure && !this.draft.trim()) {
-            if (this.searchFailure === 'annotations' || this.searchFailure === 'rejected') {
-              Button(this.searchFailure === 'annotations' ? '试非流式' : '精简参数').fontSize(12).height(36)
-                .fontColor($r('app.color.source')).backgroundColor($r('app.color.surface'))
-                .onClick(() => this.prepareSearchRetry(this.searchFailure === 'annotations' ? 'json' : 'minimal'))
-            }
-            Button('改普通回答').fontSize(12).height(36).layoutWeight(1)
-              .fontColor($r('app.color.secondary')).backgroundColor(Color.Transparent)
-              .onClick(() => this.useQuestionAgain())
-          } else {
-            Blank()
-          }
+          Button('改普通回答').fontSize(13).height(36)
+            .fontColor($r('app.color.source')).backgroundColor($r('app.color.surface'))
+            .onClick(() => this.useQuestionAgain())
+          Blank()
         }.width('100%')
       }
       Row({ space: 6 }) {
@@ -1606,6 +1780,10 @@ struct Index {
               Row() {
                 Text(item.title).layoutWeight(1).fontSize(15).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
                   .padding(12).fontColor($r('app.color.ink')).onClick(() => this.selectThread(item))
+                if (this.memoryReady && this.scope.enabled && this.scope.history && !this.paused) {
+                  Button('加入记忆').fontSize(12).fontColor($r('app.color.source')).backgroundColor(Color.Transparent)
+                    .onClick(() => this.offerHistory(item))
+                }
                 Button('删除').fontSize(12).fontColor($r('app.color.secondary')).backgroundColor(Color.Transparent)
                   .onClick(() => this.deleteThread(item.id))
               }.height(48).width('100%').borderRadius(14).backgroundColor(item.id === this.current ? $r('app.color.surface') : $r('app.color.launch_background'))
@@ -1719,7 +1897,18 @@ struct Index {
             Toggle({ type: ToggleType.Switch, isOn: this.useStream }).selectedColor($r('app.color.ink'))
               .onChange((value: boolean) => { this.useStream = value; })
           }.width('100%')
-          Text('普通聊天最多附带 20 轮成功问答和已启用的相关记忆。联网搜索仅发当前问题，可能额外收费。请勿在聊天中粘贴密钥。')
+          if (this.useResponses) {
+            Row() {
+              Text('自动联网搜索').fontSize(15).fontColor($r('app.color.ink'))
+              Blank()
+              Toggle({ type: ToggleType.Switch, isOn: this.allowWeb }).selectedColor($r('app.color.source'))
+                .onChange((value: boolean) => { this.allowWeb = value; })
+            }.width('100%')
+            Text(this.webPaused ? '服务拒绝了工具请求，自动搜索已暂停。保存后重新尝试。' :
+              '模型可根据上文和已授权记忆提取公开检索词，每轮最多查两次，可能额外收费。说“不要联网”可跳过本轮。临时聊天仅在明确要求时搜索。')
+              .fontSize(13).lineHeight(20).fontColor($r('app.color.secondary'))
+          }
+          Text('普通聊天最多附带 20 轮成功问答和已启用的相关记忆。请勿在聊天中粘贴密钥。')
             .fontSize(13).fontColor($r('app.color.secondary')).lineHeight(20)
         }.width('100%').alignItems(HorizontalAlign.Start).padding(22)
       }.width('100%').layoutWeight(1).align(Alignment.Top)
@@ -1759,7 +1948,10 @@ struct Index {
           scope: this.scope, ready: this.memoryReady, paused: this.paused, errorText: this.memoryError,
           initialQuery: this.memoryQuery,
           onExplore: (view: string, id: string) => this.explore(view, id),
-          onSummarize: (value: boolean) => { this.toggleMemory(true, true, value); },
+          topics: this.topics,
+          onHistory: (value: boolean) => { this.toggleMemory(true, this.scope.automatic, value); },
+          onTopic: (action: string, d: Topic, text: string): Promise<string> => this.changeTopic(action, d, text),
+          versions: (id: string): Topic[] => this.engine?.book.versions(id) ?? [],
           onClose: () => this.closePanel(),
           onToggle: (enabled: boolean, auto: boolean) => this.toggleMemory(enabled, auto),
           onWrite: (text: string, id: string): Promise<string> => this.writeManual(text, id),

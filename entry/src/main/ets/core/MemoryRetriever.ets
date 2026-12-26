@@ -1,3 +1,4 @@
+import { expandHistory } from './MemoryBook';
 import { MemoryDatabase, memoryDay } from './MemoryDatabase';
 import { safeSlice, recallTerms, recallSafe } from './MemoryLearner';
 import { Turn, tokenEstimate } from './Chat';
@@ -18,6 +19,7 @@ export class RecallCard {
 }
 
 export class RecallPlan {
+  scores: Map<string, number> = new Map<string, number>();
   selected: SelectedMemory = new SelectedMemory();
   cards: RecallCard[] = [];
   choices: RecallCard[] = [];
@@ -194,6 +196,53 @@ export class MemoryRetriever {
     return this.recent(range, limit);
   }
 
+  history(query: string, current: string, limit: number, safe: (value: string) => boolean,
+    semantic: Map<string, number>): RecallCard[] {
+    const range = new RecallRange(query, Date.now());
+    const cue = query.replace(/(?:\d{4}年)?\d{1,2}月\d{1,2}[日号]|最近一周|过去七天|近七天|上个月|上月|上周|昨天|前天|昨晚|今天|上回|上次|之前|以前|我们|最近|那次|继续|聊了什么|聊了啥|讨论了什么|那个方案|还记得|说过什么|原话|提过|哪些|聊天记录/g, ' ').trim();
+    const words = expandHistory(cue);
+    const pool = new Map<string, RecallCard>();
+    const general = !words.length && (range.dated || /最近|继续|上次|上回|之前|聊天记录/.test(query));
+    let matches = general ? this.recent(range, 40) : this.lookup(words, range);
+    // An old thread may predate aliases or a formal topic. An unresolved reference can
+    // use a few recent leads, while ordinary keyword searches return no unrelated text.
+    if (!matches.length && !range.dated && /那家|那只|那本|哪只|上回|上次那个|那家公司|^股票$|^公司$/.test(query)) {
+      matches = this.recent(range, 8);
+    }
+    matches.forEach((card: RecallCard) => { pool.set(card.id, card); });
+    semantic.forEach((score: number, mid: string) => {
+      if (score >= 0.8 && !pool.has(mid) && pool.size < 60) {
+        const c = this.card(mid);
+        if (c && (!range.dated || (c.at >= range.start && c.at < range.end))) {
+          pool.set(mid, c);
+        }
+      }
+    });
+    const results: RecallCard[] = [];
+    pool.forEach((c: RecallCard) => {
+      if (current !== c.thread && safe(c.topic + ' ' + c.excerpt)) {
+        c.score = c.matches * 6 + (semantic.get(c.id) ?? 0) * 12;
+        results.push(c);
+      }
+    });
+    results.sort((a: RecallCard, b: RecallCard): number => b.score - a.score || b.at - a.at);
+    const picked: RecallCard[] = [];
+    const focus = words.slice().sort((a: string, b: string): number => b.length - a.length);
+    for (let i = 0; i < results.length && picked.length < limit; i++) {
+      const c = results[i];
+      const pair = this.db.pair(c.id);
+      if (pair.length !== 2 || !pair[1].successful || !safe(pair[0].content)) {
+        continue;
+      }
+      c.excerpt = quoteNear(pair[0].content, focus, 230);
+      if (!pair[1].search && !pair[1].cost && !pair[1].recalled?.length && !pair[1].noteIds?.length && safe(pair[1].content)) {
+        c.answer = quoteNear(pair[1].content, focus, 250);
+      }
+      picked.push(c);
+    }
+    return picked;
+  }
+
   retrieve(scope: MemoryScope, question: string, current: string, key: string,
     now: number, picked: string = '', semantic: Map<string, number> = new Map<string, number>()): RecallPlan {
     const range = new RecallRange(question, now);
@@ -204,7 +253,10 @@ export class MemoryRetriever {
     const broad = range.dated && /聊了什么|聊了啥|聊过什么|聊啥|做了什么|说了什么|干了什么|讨论了什么|总结一下昨天|回顾一下昨天/.test(question);
     const cue = question.replace(/((?:\d{4}年)?\d{1,2}月\d{1,2}[日号]|昨天|前天|今天|上周|上个月|上月|昨晚|昨天的|我们|那个|之前|上次|上回|继续|接着|当时|记得|说过|讲过|你还|现在|一下|那个|帮我|聊了什么|到哪里|的方案|这个问题|那个项目|哪里了)/g, ' ');
     const words = recallTerms(cue, 20);
-    const generic = continuing && !words.filter((w: string): boolean =>
+    // A cross-chat reference can have no literal terms in common with its antecedent.
+    // Use the existing topic chooser when recent conversations are ambiguous.
+    const reference = past && /(?:聊过|聊的|提过|提到|说过|讨论过|上次|上回|之前).{0,8}那(?:家|只|支|本|款|部|个项目|个模型|个产品)/.test(question);
+    const generic = reference || continuing && !words.filter((w: string): boolean =>
       !/^(?:个方|方案|项目|个项|事情|那个|计划|工作|进度|进展|如何|一步|接下|下去|的项|的事|的新|做得|做到|到哪|哪儿|吧了)$/.test(w)).length;
     const blocks = this.db.exclusions();
     const pool = new Map<string, RecallCard>();
@@ -280,7 +332,7 @@ export class MemoryRetriever {
       return result;
     }
     const cards: RecallCard[] = [];
-    const order = broad ? diverse.concat(ranked) : ranked;
+    const order = reference && !picked ? diverse.slice(0, 1) : (broad ? diverse.concat(ranked) : ranked);
     const thread = continuing && ranked.length ? ranked[0].thread : '';
     const unique = new Set<string>();
     const focus = words.slice().sort((x: string, y: string): number => y.length - x.length);
@@ -296,7 +348,7 @@ export class MemoryRetriever {
       if (past || detail || continuing || !c.digest) {
         c.excerpt = quoteNear(pair[0].content, focus, detail ? 450 : 180);
       }
-      if ((detail || continuing || past) && !pair[1].recalled?.length && !pair[1].noteIds?.length &&
+      if ((detail || continuing || past) && !pair[1].search && !pair[1].cost && !pair[1].recalled?.length && !pair[1].noteIds?.length &&
         recallSafe(pair[1].content, key, blocks)) {
         c.answer = quoteNear(pair[1].content, focus, detail ? 650 : 230);
       }

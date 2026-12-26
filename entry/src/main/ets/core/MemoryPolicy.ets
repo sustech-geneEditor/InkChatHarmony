@@ -8,6 +8,7 @@ export class Note {
   linked?: boolean;
   inferred?: boolean;
   pinned: boolean = false;
+  locked?: boolean;
   createdAt: number = 0;
   updatedAt: number = 0;
 }
@@ -16,7 +17,9 @@ export class MemoryScope {
   base: string = '';
   enabled: boolean = false;
   automatic: boolean = true;
-  summarize: boolean = true;
+  summarize: boolean = false;
+  history: boolean = true;
+  instructions: string = '';
   notes: Note[] = [];
 }
 
