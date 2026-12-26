@@ -1,20 +1,26 @@
+import { FileCitation } from '../core/files/FileTypes';
 import { FormulaReply } from './FormulaReply';
 import { hasFormula } from '../core/Formula';
-import { SearchInfo, SourceLink, SearchSpan, searchLabel, searchSpans, publicHost } from '../core/WebSearch';
+import { SearchInfo, SourceLink, SearchSpan, searchLabel, displaySpans, publicHost } from '../core/WebSearch';
 
 @Component
 export struct SearchReply {
   @Prop content: string;
-  @Prop info: SearchInfo;
+  @Prop info: SearchInfo = new SearchInfo();
+  @Prop web: boolean = true;
+  @Prop files: FileCitation[] = [];
+  onFile: (point: FileCitation) => void = () => {};
   onVisit: (link: SourceLink) => void = () => {};
   onList: (info: SearchInfo) => void = () => {};
 
   build() {
     Column({ space: 8 }) {
-      Text(searchLabel(this.info)).fontSize(13).lineHeight(20)
+      if (this.web) {
+        Text(searchLabel(this.info)).fontSize(13).lineHeight(20)
         .fontColor(this.info.completed && !this.info.interrupted ? $r('app.color.secondary') : $r('app.color.warning'))
+      }
       if (hasFormula(this.content)) {
-        FormulaReply({ content: this.content, info: this.info, onVisit: this.onVisit })
+        FormulaReply({ content: this.content, info: this.info, onVisit: this.onVisit, files: this.files, onFile: this.onFile })
       } else {
         this.PlainText()
       }
@@ -27,8 +33,11 @@ export struct SearchReply {
   @Builder
   PlainText() {
     Text() {
-      ForEach(searchSpans(this.content, this.info), (part: SearchSpan) => {
-        if (part.source < 0) {
+      ForEach(displaySpans(this.content, this.info, this.files), (part: SearchSpan) => {
+        if (part.source < -1) {
+          Span(part.text).fontWeight(FontWeight.Medium).fontColor($r('app.color.source'))
+            .decoration({ type: TextDecorationType.Underline }).onClick(() => this.onFile(this.files[-2 - part.source]))
+        } else if (part.source < 0) {
           Span(part.text)
         } else {
           Span(part.text).fontWeight(FontWeight.Medium).fontColor($r('app.color.source'))

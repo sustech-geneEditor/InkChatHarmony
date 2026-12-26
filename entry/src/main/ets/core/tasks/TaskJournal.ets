@@ -1,3 +1,6 @@
+import { DocumentJobs } from '../files/ReadingJob';
+import { AttachmentStore, sameRefs } from '../files/AttachmentStore';
+import { messageTitle, cloneRefs } from '../files/FileTypes';
 import { MemoryDatabase } from '../MemoryDatabase';
 import { Thread, Turn, Settings, endpoint } from '../Chat';
 import { ChatTask, ConversationState, QueueMessage, ReplyLink, TEMPORARY_ID, canStoreText } from './TaskTypes';
@@ -6,7 +9,7 @@ function scopedThread(id: string, base: string, turns: Turn[]): Thread {
   const thread = new Thread();
   thread.id = id;
   thread.base = base;
-  thread.title = turns[0]?.content.replace(/\s+/g, ' ').slice(0, 32) || '等待发送';
+  thread.title = messageTitle(turns[0]?.content ?? '', turns[0]?.files);
   thread.turns = turns;
   return thread;
 }
@@ -15,8 +18,13 @@ function scopedThread(id: string, base: string, turns: Turn[]): Thread {
 export class TaskJournal {
   private db: MemoryDatabase;
 
-  constructor(db: MemoryDatabase) {
+  files: AttachmentStore;
+  jobs: DocumentJobs;
+
+  constructor(db: MemoryDatabase, files?: AttachmentStore) {
     this.db = db;
+    this.files = files ?? new AttachmentStore(db);
+    this.jobs = new DocumentJobs(db);
   }
 
   private assertOwner(item: QueueMessage): void {
@@ -42,7 +50,10 @@ export class TaskJournal {
       }
       if (!owner) {
         db.run('INSERT INTO conversations VALUES(?,?,?,?,?,0)', [item.thread, item.space, item.config.base,
-          item.text.replace(/\s+/g, ' ').slice(0, 32), Date.now()]);
+          messageTitle(item.text, item.files), Date.now()]);
+      }
+      if (item.files?.length || this.files.refs(fromBlank ? '' : item.thread).length) {
+        this.files.enqueue(item.thread, item.id, item.files ?? [], fromBlank);
       }
       db.run('INSERT INTO message_queue VALUES(?,?,?,?,?)', [item.id, item.space, item.thread,
         item.cutAt >= 0 ? 0 : 1, JSON.stringify(item)]);
@@ -58,7 +69,10 @@ export class TaskJournal {
 
   remove(item: QueueMessage): void {
     this.assertOwner(item);
-    this.db.run('DELETE FROM message_queue WHERE id=? AND space=? AND thread=?', [item.id, item.space, item.thread]);
+    this.db.write(() => {
+      this.files.withdraw(item.thread, item.id);
+      this.db.run('DELETE FROM message_queue WHERE id=? AND space=? AND thread=?', [item.id, item.space, item.thread]);
+    });
   }
 
   begin(task: ChatTask): void {
@@ -70,10 +84,14 @@ export class TaskJournal {
         db.first('SELECT n FROM conversations WHERE id=? AND space=?', [item.thread, item.space]) !== String(task.question)) {
         throw new Error('Stale task');
       }
-      this.remove(item);
+      if (item.files?.length) {
+        this.files.begin(item.thread, item.id, item.files, task.question);
+      }
+      db.run('DELETE FROM message_queue WHERE id=? AND space=? AND thread=?', [item.id, item.space, item.thread]);
       db.append(scopedThread(item.thread, item.config.base, task.turns), false);
       db.run('INSERT INTO chat_tasks VALUES(?,?,?,?,?,?,?,?)',
         [item.id, item.space, item.thread, 'running', task.question, -1, '', task.started]);
+      if (task.job) { this.jobs.create(task.job); }
     });
   }
 
@@ -92,14 +110,15 @@ export class TaskJournal {
     const pos = task.turns.length > task.question + 1 ? task.question + 1 : -1;
     const notify = status === 'done' && unread && pos >= 0;
     db.write(() => {
-      if (!db.first("SELECT 1 FROM chat_tasks WHERE id=? AND space=? AND state='running' AND thread=?",
-        [item.id, item.space, item.thread]) ||
+      if (!db.first("SELECT 1 FROM chat_tasks WHERE id=? AND space=? AND state=? AND thread=?",
+        [item.id, item.space, task.job ? 'reading' : 'running', item.thread]) ||
         db.first('SELECT n FROM conversations WHERE id=? AND space=?', [item.thread, item.space]) !== String(task.question + 1)) {
         throw new Error('Duplicate or expired completion');
       }
       if (pos >= 0) {
         db.append(scopedThread(item.thread, item.config.base, task.turns), false);
       }
+      if (task.job) { this.jobs.finish(task.job); }
       db.run("UPDATE chat_tasks SET state=?,answer=?,fragment='' WHERE id=? AND space=?",
         [status, pos, item.id, item.space]);
       this.state(c);
@@ -184,16 +203,22 @@ export class TaskJournal {
       c.follow = row[4] !== '0';
       c.queue.paused = row[5];
     });
+    db.rows("SELECT DISTINCT thread FROM attachment_refs WHERE space=? AND owner='draft'", [db.space])
+      .forEach((r: string[]) => { get(r[0]).files = this.files.refs(r[0]); });
     this.interrupted(get);
+    this.jobs.restore(config, get);
     db.rows('SELECT id,thread,body FROM message_queue WHERE space=? ORDER BY priority,rowid',
       [db.space]).forEach((row: string[]) => {
       const c = get(row[1]);
       try {
         const q = JSON.parse(row[2]) as QueueMessage;
         if (row[0] !== q.id || row[1] !== q.thread || db.space !== q.space || !canStoreText(q.text, '') ||
-          !q.text.trim() || q.thread === TEMPORARY_ID || !q.config || q.config.base !== config.base) {
+          (!q.text.trim() && !q.files?.length) || q.thread === TEMPORARY_ID || !q.config || q.config.base !== config.base) {
           throw new Error('Invalid queue item');
         }
+        q.files = cloneRefs(q.files ?? []);
+        this.files.validate(q.thread, q.files);
+        if (!sameRefs(q.files, this.files.refs(q.thread, q.id))) { throw new Error('Missing file'); }
         c.queue.items.push(q);
         c.queue.paused = endpoint(q.config) !== endpoint(config) ? '请先切回原接口协议' :
           (c.queue.paused || '重新打开后，请确认继续队列');

@@ -53,9 +53,9 @@ window.inkRender = function (pieces) {
       continue;
     }
     lineStart = false;
-    if (p.kind === 'cite' && Number.isSafeInteger(p.source) && p.source >= 0) {
+    if ((p.kind === 'cite' || p.kind === 'file') && Number.isSafeInteger(p.source) && p.source >= 0) {
       const link = element('a', p.text);
-      link.href = 'inkchat-cite://source/' + p.source;
+      link.href = (p.kind === 'file' ? 'inkchat-cite://attachment/' : 'inkchat-cite://source/') + p.source;
       fragment.append(link);
     } else if (p.kind === 'pre' || p.kind === 'code') {
       fragment.append(element(p.kind, p.text));

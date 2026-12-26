@@ -1,3 +1,7 @@
+import type { ReadingPlan } from '../files/ReadingPlan';
+import type { ReadingJob } from '../files/ReadingJob';
+import type { FileSession } from '../files/FileSession';
+import { FileRef, FILE_AUTO_PROMPT } from '../files/FileTypes';
 import { util } from '@kit.ArkTS';
 import { Settings, Turn, tokenEstimate } from '../Chat';
 import type { AgentRunner } from '../agent/AgentRunner';
@@ -51,6 +55,9 @@ export function canStoreText(text: string, key: string): boolean {
 export class QueueMessage {
   id: string = util.generateRandomUUID(true);
   text: string = '';
+  files: FileRef[] = [];
+  textOnlyFiles: boolean = false;
+  reading?: ReadingPlan;
   thread: string = '';
   space: string = '';
   connection: string = '';
@@ -116,6 +123,8 @@ export class ChatTask {
   request: MemoryRequest = new MemoryRequest();
   scope: MemoryScope = new MemoryScope();
   tools?: MemorySession;
+  files?: FileSession;
+  job?: ReadingJob;
   http: number = 0;
   began: boolean = false;
   revoked: boolean = false;
@@ -127,14 +136,20 @@ export class ChatTask {
   input(): Turn[] {
     const at = this.item.cutAt;
     if (at < 0 || this.turns[at]?.role !== 'user') {
+      if (!this.item.text && this.item.files?.length) {
+        return this.turns.slice(0, -1).concat([new Turn('user', FILE_AUTO_PROMPT)]);
+      }
+      if (!this.files && !this.job) {
+        return this.turns.filter((turn: Turn): boolean => !turn.fileContext && !turn.files?.length && !turn.fileCitations?.length);
+      }
       return this.turns;
     }
     const previous = this.turns[at + 1];
     const visible = previous?.role === 'assistant' && previous.interrupted === 'cut' ?
       interruptionText(previous.content) : '';
     const prompt = '我在上一轮中途插话。以下引用是未完成的对话，仅供理解本次更正。\n原问题：' +
-      JSON.stringify(this.turns[at].content) + '\n已显示的部分回答（未完成）：' + JSON.stringify(visible) +
-      '\n本次插话：' + this.item.text;
+      JSON.stringify(this.turns[at].content || FILE_AUTO_PROMPT) + '\n已显示的部分回答（未完成）：' + JSON.stringify(visible) +
+      '\n本次插话：' + (this.item.text || FILE_AUTO_PROMPT);
     return this.turns.slice(0, -1).concat([new Turn('user', prompt)]);
   }
 }
@@ -149,12 +164,14 @@ export class ReplyLink {
 export class ConversationState {
   id: string;
   draft: string = '';
+  files: FileRef[] = [];
   editing?: string;
   anchor: number = 0;
   offset: number = 0;
   follow: boolean = true;
   queue: MessageQueue = new MessageQueue();
   active?: ChatTask;
+  job?: ReadingJob;
   unread: ReplyLink[] = [];
   issue: string = '';
   failure: string = '';
@@ -174,6 +191,7 @@ export class ConversationState {
     if (this.active) {
       return taskLabel(this.active.stage);
     }
+    if (this.job) { return this.job.ready ? '阅读排队中' : (this.job.unknown ? '阅读结果未知' : '阅读已暂停'); }
     if (this.queue.paused || this.unknown >= 0) {
       return this.unknown >= 0 ? '执行结果未知' : '已暂停';
     }
@@ -193,6 +211,12 @@ export class ConversationState {
 export function taskLabel(stage: string): string {
   switch (stage) {
     case 'prepare': return '准备中';
+    case 'photo': return '查看图片';
+    case 'scan': return '识别文字';
+    case 'document': return '阅读文档';
+    case 'folder': return '查找附件';
+    case 'code': return '阅读代码';
+    case 'files': return '整理附件';
     case 'web': return '联网中';
     case 'history': return '查找历史';
     case 'read': return '查阅记忆';

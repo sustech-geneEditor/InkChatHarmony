@@ -33,6 +33,10 @@ export interface ToolField {
 export interface ToolFields {
   id?: ToolField;
   query?: ToolField;
+  start?: ToolField;
+  end?: ToolField;
+  page?: ToolField;
+  region?: ToolField;
   type?: ToolField;
   content?: ToolField;
   description?: ToolField;

@@ -1,4 +1,5 @@
-import { SearchInfo, SearchSpan, searchSpans } from './WebSearch';
+import type { FileCitation } from './files/FileTypes';
+import { SearchInfo, SearchSpan, displaySpans } from './WebSearch';
 
 export class FormulaPiece {
   kind: string;
@@ -114,11 +115,13 @@ function parsePart(text: string, items: FormulaPiece[]): void {
   }
 }
 
-export function formulaPieces(content: string, info?: SearchInfo): FormulaPiece[] {
+export function formulaPieces(content: string, info?: SearchInfo, files: FileCitation[] = []): FormulaPiece[] {
   const result: FormulaPiece[] = [];
-  const spans = info ? searchSpans(content, info) : [new SearchSpan(content)];
+  const spans = displaySpans(content, info, files);
   spans.forEach((s: SearchSpan) => {
-    if (s.source >= 0) {
+    if (s.source < -1) {
+      result.push(new FormulaPiece('file', s.text, '', -2 - s.source));
+    } else if (s.source >= 0) {
       result.push(new FormulaPiece('cite', s.text, '', s.source));
     } else {
       parsePart(s.text, result);
@@ -135,8 +138,8 @@ export function hasFormula(content: string): boolean {
     p.kind === 'inline' || p.kind === 'display' || p.kind === 'raw');
 }
 
-export function formulaScript(content: string, info?: SearchInfo): string {
-  const data = JSON.stringify(formulaPieces(content, info)).replace(/</g, '\\u003c')
+export function formulaScript(content: string, info?: SearchInfo, files: FileCitation[] = []): string {
+  const data = JSON.stringify(formulaPieces(content, info, files)).replace(/</g, '\\u003c')
     .replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
   return 'window.inkRender(' + data + ')';
 }

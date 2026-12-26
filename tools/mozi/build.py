@@ -8,6 +8,7 @@ from PIL import Image, ImageColor
 from art import p
 from poses import motion, WALL, PROPS, CARDS
 from scenes import SCENES
+from attachments import file_motion
 
 ROOT = Path(__file__).resolve().parents[2]
 PET = ROOT / 'entry/src/main/ets/core/pet'
@@ -29,6 +30,9 @@ def clips():
     assert len(set(basic+top+extras+scenes)) == 120
     for a in basic+top+extras:
         yield a, [motion(a,n) for n in range(12)]
+    for a in values('PetTimeline','FILE_ACTIONS'):
+        for prefix,pose in (('', 'floor'), ('wallFile_', 'left'), ('topFile_', 'top')):
+            yield prefix+a, [file_motion(a,n,pose) for n in range(12)]
     for a,count in zip(scenes,lengths,strict=True):
         yield a, [SCENES[a](n) for n in range(count)]
     for a in WALL+CARDS+('letterSmall','letterBig')+tuple(prefix+k for prefix in ('prop_', 'wall_') for k in PROPS):

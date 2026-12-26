@@ -9,7 +9,7 @@ function encode(look) {
   const cells=Buffer.from(img.cells).toString('base64');
   return {size:img.size,colors:img.colors,cells};
 }
-const data={squid:[],crab:[],search:[],climb:[],stories:[],demo:[]};
+const data={squid:[],crab:[],files:[], search:[],climb:[],stories:[],demo:[]};
 for(const s of ['squid','crab']){
   for(const [i,id] of x.galleryIds(s).entries()){
     const count=x.motionLength(s,id);
@@ -35,6 +35,19 @@ for(let n=0;n<12;n++){
     }
     data[key].push(row);
   }
+}
+for(const action of x.FILE_ACTIONS){
+  const row={action,name:x.galleryNames('squid')[x.galleryIds('squid').indexOf(action)],frames:[]};
+  for(let n=0;n<12;n++){
+    const poses=[];
+    for(const species of ['squid','crab']){
+      for(const edge of ['floor','left','right','top']){
+        poses.push(encode(x.previewLook(species,action,Math.floor(n*x.motionLength(species,action)/12),edge)));
+      }
+    }
+    row.frames.push(poses);
+  }
+  data.files.push(row);
 }
 // Simulated gestures and events use app coordinates, with a 60 vp header.
 const p=new x.PetController(()=>.35), b=p.body;

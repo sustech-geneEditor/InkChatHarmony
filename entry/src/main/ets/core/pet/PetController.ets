@@ -3,7 +3,7 @@ import { PetPreferences, cleanPreferences } from './PetPreferences';
 
 import { PetRail, onRail, snapRail } from './PetRail';
 import { PetBehavior, SQUID_CALM, SQUID_TOUCH, SQUID_TRAVEL } from './PetBehavior';
-import { PetTimeline, STORIES, motionFrame } from './PetTimeline';
+import { PetTimeline, STORIES, motionFrame, FILE_ACTIONS } from './PetTimeline';
 
 const CALM = ['blink','tilt','stare','wave','scratch','lie','bubbles','stretch','yawn','clash','curious','shy','dance','peek'];
 const MOBILE = ['walk','run','hop','spin','climb','sneak','hide','dance','walk','hop'];
@@ -193,7 +193,7 @@ export class PetController {
     this.railMoving = false;
     if (!this.docked() || !this.settings.rail || !this.settings.roam || this.body.held || this.down ||
       this.scrolling || now < this.personalUntil || this.low || this.resting() ||
-      (this.settings.species === 'squid' && this.action === 'web') ||
+      (this.settings.species === 'squid' && this.action === 'web') || FILE_ACTIONS.includes(this.action) ||
       ['topSlip','topLook','topStartle','topHeart'].includes(this.action)) {
       this.rail.stop();
       return;
@@ -310,7 +310,9 @@ export class PetController {
       return;
     }
     const squid = this.settings.species === 'squid';
-    if (kind === 'queued' && current && squid) {
+    if ((kind === 'fileDone' || kind === 'fileFail') && current) {
+      this.react(kind, now, 1250);
+    } else if (kind === 'queued' && current && squid) {
       if (this.special !== 'switch' || now >= this.specialUntil) this.react('queued', now, 850);
     } else if (kind === 'typing' && current) {
       this.lastTouch = now;
@@ -338,6 +340,8 @@ export class PetController {
       if (kind !== 'failed' || this.special !== 'error' || now >= this.specialUntil) {
         this.react(kind === 'failed' ? 'flip' : 'error', now, 1200);
       }
+    } else if (kind === 'stage' && FILE_ACTIONS.includes(stage)) {
+      this.react(stage, now, 1180);
     } else if (kind === 'stage' && (stage === 'read' || stage === 'web' || stage === 'history' || stage === 'note')) {
       this.react(this.working(now), now, 700);
     } else if (kind === 'read' && !this.mail && this.special === 'mail') {
@@ -356,6 +360,7 @@ export class PetController {
   }
 
   private working(now: number): string {
+    if (FILE_ACTIONS.includes(this.stage)) { return this.stage; }
     switch (this.stage) {
       case 'history': return 'history';
       case 'read': return 'read';

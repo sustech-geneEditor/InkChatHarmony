@@ -151,6 +151,10 @@ export class Transport {
     this.send(config, key, bodyFor(config, turns, context, propose, search, digest));
   }
 
+  startPayload(config: Settings, key: string, payload: string): void {
+    this.send(config, key, payload);
+  }
+
   startAgent(config: Settings, key: string, payload: string, calls: ToolCallReader): void {
     this.reader.calls = calls;
     this.send(config, key, payload);

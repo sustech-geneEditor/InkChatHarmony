@@ -1,3 +1,4 @@
+import { FileCitation } from '../core/files/FileTypes';
 import { webview } from '@kit.ArkWeb';
 import { SearchInfo, SourceLink } from '../core/WebSearch';
 import { formulaScript } from '../core/Formula';
@@ -6,6 +7,8 @@ import { formulaScript } from '../core/Formula';
 export struct FormulaReply {
   @Prop @Watch('changed') content: string;
   @Prop info: SearchInfo = new SearchInfo();
+  @Prop files: FileCitation[] = [];
+  onFile: (point: FileCitation) => void = () => {};
   onVisit: (source: SourceLink) => void = () => {};
   @State private failed: boolean = false;
   private controller: webview.WebviewController = new webview.WebviewController();
@@ -38,7 +41,7 @@ export struct FormulaReply {
     this.pending = true;
     const value = this.content;
     try {
-      const result = await this.controller.runJavaScript(formulaScript(value, this.info));
+      const result = await this.controller.runJavaScript(formulaScript(value, this.info, this.files));
       if (this.active && result !== '1') {
         this.failed = true;
       }
@@ -58,6 +61,12 @@ export struct FormulaReply {
     const url = request.getRequestUrl();
     if (!this.ready && /^(resource|file):\/\/.*\/math\/index\.html$/.test(url)) {
       return false;
+    }
+    const target = url.match(/^inkchat-cite:\/\/attachment\/([0-9]{1,3})$/);
+    if (this.ready && target && request.isMainFrame() && request.isRequestGesture()) {
+      const point = this.files[Number(target[1])];
+      if (point) { this.onFile(point); }
+      return true;
     }
     const match = url.match(/^inkchat-cite:\/\/source\/([0-9]{1,5})$/);
     if (this.ready && match && request.isMainFrame() && request.isRequestGesture()) {

@@ -1,3 +1,4 @@
+import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { asset } from '@kit.AssetStoreKit';
 import { util } from '@kit.ArkTS';
 import { BusinessError } from '@kit.BasicServicesKit';
@@ -32,6 +33,35 @@ export function connectionError(code: number): string {
 
 function encodeAsset(text: string): Uint8Array {
   return util.TextEncoder.create('utf-8').encodeInto(text);
+}
+
+// A picker can background the app and clear its foreground-only key. Compare a re-entry
+// within this page lifetime without retaining the credential, or persisting a verifier.
+export class SessionMatch {
+  private salt: string = '';
+  private mark: string = '';
+
+  private digest(key: string): string {
+    const data = encodeAsset(this.salt + '\n' + key);
+    try {
+      const md = cryptoFramework.createMd('SHA256');
+      md.updateSync({ data: data });
+      return new util.Base64Helper().encodeToStringSync(md.digestSync().data);
+    } catch {
+      return '';
+    } finally {
+      data.fill(0);
+    }
+  }
+
+  set(key: string): void {
+    this.salt = key ? util.generateRandomUUID(true) : '';
+    this.mark = key ? this.digest(key) : '';
+  }
+
+  matches(key: string): boolean {
+    return !!key && !!this.mark && this.digest(key) === this.mark;
+  }
 }
 
 function decodeAsset(data: Uint8Array): string {

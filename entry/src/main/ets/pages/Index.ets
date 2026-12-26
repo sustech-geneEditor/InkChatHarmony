@@ -1,3 +1,10 @@
+import { AttachmentSheet, FileStrip, FilePreview, PasswordSheet } from './AttachmentViews';
+import { FileResult, FileCard, FileMeta, FileRef, FileCitation, FilePoint, fileIssue, cloneRefs, isDocument, MAX_FILES } from '../core/files/FileTypes';
+import { sameRefs } from '../core/files/AttachmentStore';
+import { pickFiles, fromSelection, pastedPhoto, cameraPhoto } from '../core/files/FilePicker';
+import { ReadingPlan, planReading, readingEstimate, fullReading } from '../core/files/ReadingPlan';
+import { sentScope, fileTargets, continuesFileAnswer } from '../core/files/FileSession';
+import { taskLabel } from '../core/tasks/TaskTypes';
 import { PetLayer, PetLayout } from './PetLayer';
 import { PetSettings } from './PetSettings';
 import { PetRect } from '../core/pet/PetPhysics';
@@ -8,7 +15,7 @@ import { LengthMetrics } from '@kit.ArkUI';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { common } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
-import { CredentialStore, validSecret, connectionError } from '../core/CredentialStore';
+import { CredentialStore, SessionMatch, validSecret, connectionError } from '../core/CredentialStore';
 import { SearchInfo, SourceLink, publicHost } from '../core/WebSearch';
 import { FormulaReply } from './FormulaReply';
 import { hasFormula } from '../core/Formula';
@@ -44,6 +51,23 @@ struct Index {
   @State private current: string = '';
   @State private panel: string = '';
   @State private draft: string = '';
+  @State private fileCards: FileCard[] = [];
+  @State private priorFiles: FileCard[] = [];
+  @State private preview: FileCard | undefined = undefined;
+  @State private previewPoint: FilePoint = new FilePoint();
+  @State private previewIndex: number = -1;
+  @State private preparingFile: string = '';
+  @State private passwordRetry: boolean = false;
+  @State private bookStatus: string = '';
+  @State private bookPaused: boolean = false;
+  @State private bookWaiting: boolean = false;
+  @State private bookPausing: boolean = false;
+  @State private notePreview: string = '';
+  @State private noteWarning: string = '';
+  private passAnswer?: (password: string) => void;
+  private pickEpoch: number = 0;
+  private sessionMatch: SessionMatch = new SessionMatch();
+  private fileReconnect?: (allowed: boolean) => void;
   @State private writing: boolean = false;
   @State private partial: string = '';
   @State private notice: string = '';
@@ -212,6 +236,7 @@ struct Index {
       this.ready = true;
       if (!resume) {
         this.draft = this.tasks.state('').draft;
+        this.refreshFiles();
         this.tasks.view('', true);
       }
       this.refreshTasks();
@@ -229,6 +254,8 @@ struct Index {
   aboutToDisappear(): void {
     this.savePosition();
     this.disposed = true;
+    this.sessionMatch.set('');
+    this.cancelFileOperation();
     this.unsubscribe?.();
     this.unsubscribe = undefined;
     this.tasks.view('', false);
@@ -476,6 +503,14 @@ struct Index {
     if (kind === 'typing') {
       return;
     }
+    if (kind === 'attachments') {
+      if (event.thread === this.current) { this.refreshFiles(); }
+      return;
+    }
+    if (kind === 'lock') {
+      this.cancelFileOperation();
+      if (['preview', 'password', 'fileNote'].includes(this.panel)) { this.closePanel(); }
+    }
     if (kind === 'lock' || kind === 'background') {
       this.apiKey = '';
       this.inputKey = '';
@@ -544,7 +579,14 @@ struct Index {
     this.partial = task?.partial ?? '';
     this.searchProgress = task?.webStatus ?? '';
     this.searches = task?.searches.slice() ?? [];
-    this.memoryProgress = task?.stage === 'suspended' ? '已暂停，等待回到前台' : (task?.memoryStatus ?? '');
+    const job = task?.job ?? state.job;
+    this.bookStatus = job?.progress() ?? '';
+    this.bookPaused = !!state.job;
+    this.bookWaiting = !!state.job?.ready;
+    this.bookPausing = !!task?.job?.pause;
+    this.memoryProgress = task?.stage === 'suspended' ? '已暂停，等待回到前台' :
+      (task && ['photo', 'document', 'code', 'folder', 'files', 'scan'].includes(task.stage) ?
+        taskLabel(task.stage) + '…' : (task?.memoryStatus ?? ''));
     if (!task) {
       this.showQueries = false;
     }
@@ -557,6 +599,7 @@ struct Index {
     this.unknown = state.unknown;
     if (reload) {
       this.turns = this.tasks.turns(this.current);
+      this.refreshFiles();
       this.scheduleField();
       this.badges = state.badges.slice();
     }
@@ -755,6 +798,16 @@ struct Index {
   }
 
   private closePanel(): void {
+    if (this.panel === 'settings') { this.finishFileReconnect(false); }
+    if (this.panel === 'password' && this.passAnswer) {
+      const done = this.passAnswer;
+      this.passAnswer = undefined;
+      done('');
+    }
+    this.preview = undefined;
+    this.notePreview = '';
+    this.noteWarning = '';
+    this.priorFiles = [];
     this.inputKey = '';
     this.sourceList = new SearchInfo();
     this.allowSaved = false;
@@ -777,6 +830,7 @@ struct Index {
     if (this.ready) {
       this.savePosition();
     }
+    this.cancelFileOperation();
     this.resetSearch();
     this.resetBadges();
     try {
@@ -807,6 +861,7 @@ struct Index {
     clearTimeout(this.scrollTimer);
     this.resetSearch();
     this.resetBadges();
+    this.cancelFileOperation();
     this.current = '';
     this.syncTask(true);
     this.draft = this.tasks.state('').editing ?? this.tasks.state('').draft;
@@ -989,6 +1044,7 @@ struct Index {
     this.lifecycle++;
     this.engine?.cancel();
     this.connectionId = '';
+    this.sessionMatch.set('');
     this.tasks.connect(this.config, '', '', true);
     this.restoredConsent = false;
     this.vaultBusy = true;
@@ -1058,7 +1114,10 @@ struct Index {
     const replacing = !!this.inputKey.trim();
     const previous = this.connectionId;
     const remember = this.remember;
-    const freshIdentity = replacing || changed;
+    const switched = this.separate || this.returnDefault || !!this.chosen;
+    const returning = replacing && !changed && !previous && !this.apiKey && !switched &&
+      this.sessionMatch.matches(this.inputKey.trim());
+    const freshIdentity = changed || switched || (replacing && !returning);
     const disruptive = freshIdentity || remember !== !!previous || (!this.allowWeb && this.config.autoWeb !== false);
     if (disruptive && this.tasks.hasWork() && !this.confirmedStop) {
       this.getUIContext().showAlertDialog({
@@ -1086,7 +1145,12 @@ struct Index {
       this.formError = '请填写完整模型 ID，不含空格。';
       return;
     }
-    if (freshIdentity && this.temporary && this.turns.length > 0) {
+    if (this.fileReconnect && !returning) {
+      this.formError = '请用原连接的密钥继续添加附件。如需切换账号，请先取消本次选择。';
+      return;
+    }
+    if (freshIdentity && this.temporary && (this.turns.length > 0 || this.fileCards.length > 0 ||
+      this.queue.length > 0 || !!this.draft.trim() || this.writing)) {
       this.formError = '请先结束临时聊天，再切换服务或更换密钥。';
       return;
     }
@@ -1165,9 +1229,9 @@ struct Index {
               (this.returnDefault ? base : (this.chosen && this.database.spacesFor(base).includes(this.chosen) ?
                 this.chosen : this.database.scopeFor(base)));
             this.engine?.cancel();
-            this.database.settings(config, nextId, freshIdentity ? '' : this.current, space);
+            this.database.settings(config, nextId, freshIdentity || this.temporary ? '' : this.current, space);
           } else {
-            saveArchive(this.directory, config, this.history, nextId, freshIdentity ? '' : this.current);
+            saveArchive(this.directory, config, this.history, nextId, freshIdentity || this.temporary ? '' : this.current);
           }
           this.diskWarning = '';
         } catch {
@@ -1194,7 +1258,9 @@ struct Index {
       }
       this.configured = true;
       this.apiKey = remember ? '' : nextKey;
-      this.tasks.connect(config, nextId, this.apiKey, disruptive);
+      this.sessionMatch.set(this.apiKey);
+      this.tasks.connect(config, nextId, this.apiKey, disruptive, !freshIdentity);
+      this.tasks.capabilities.clear();
       this.tasks.webPaused = false;
       this.tasks.memoryPaused = false;
       if (freshIdentity && this.database) {
@@ -1223,6 +1289,7 @@ struct Index {
       }
       this.engine?.schedule();
       this.notice = this.memory.paused() && !this.temporary ? '本次未使用已保存的记忆。可在「个性化」中开启。' : '';
+      this.finishFileReconnect(returning);
       this.closePanel();
       if (previous && previous !== nextId) {
         try {
@@ -1416,7 +1483,7 @@ struct Index {
       this.openNotification();
       this.refreshMemory();
     };
-    if (!this.turns.length && !this.draft.trim() && !this.queue.length && !this.writing) {
+    if (!this.turns.length && !this.draft.trim() && !this.fileCards.length && !this.queue.length && !this.writing) {
       leave();
       return;
     }
@@ -1428,7 +1495,7 @@ struct Index {
   }
 
   private startTemporary(): void {
-    if (this.draft.trim()) {
+    if (this.draft.trim() || this.fileCards.length) {
       this.getUIContext().showAlertDialog({
         title: '打开临时聊天？', message: '当前输入框还有未发送的草稿。进入后会清空草稿。',
         primaryButton: { value: '取消', action: () => {} },
@@ -1441,7 +1508,9 @@ struct Index {
 
   private enterTemporary(): void {
     clearTimeout(this.draftTimer);
+    this.cancelFileOperation();
     this.tasks.draft(this.current, '');
+    if (this.fileCards.length) { this.tasks.draftFiles(this.current, []); }
     this.temporary = true;
     this.current = TEMPORARY_ID;
     this.resetSearch();
@@ -1924,12 +1993,282 @@ struct Index {
     }
   }
 
-  private async submit(picked: string = '', interrupt: boolean = false): Promise<void> {
-    if (this.writing && !this.draft.trim()) {
+  private cardsFor(refs: FileRef[]): FileCard[] {
+    try { return this.tasks.files?.cards(this.current, refs) ?? []; } catch { return []; }
+  }
+
+  private refreshFiles(): void {
+    const refs = this.tasks.state(this.current).files;
+    this.fileCards = this.cardsFor(refs);
+    if (refs.length !== this.fileCards.length) { this.notice = '部分附件已不可用，请重新选择。'; }
+  }
+
+  private priorCards(): FileCard[] {
+    return this.cardsFor(sentScope(this.turns).refs);
+  }
+
+  private fileThumb(id: string): string {
+    try { return this.tasks.files?.thumbnail(this.current, id) ?? ''; } catch { return ''; }
+  }
+
+  private attachMenu(): void {
+    if (this.preparingFile || this.vaultBusy) { return; }
+    if (!this.database || !this.tasks.reader) { this.notice = '本机加密存档不可用，暂时无法添加文件。'; return; }
+    if (!this.config.base || (!this.connectionId && !this.apiKey)) {
+      this.settings();
+      this.formError = '请先设置模型连接，以便把附件保存在正确的账号空间。';
+      return;
+    }
+    this.priorFiles = this.priorCards().filter((card: FileCard): boolean =>
+      !this.fileCards.some((draft: FileCard): boolean => draft.meta.id === card.meta.id));
+    this.openPanel('attachments');
+  }
+
+  private finishFileReconnect(allowed: boolean): void {
+    const finish = this.fileReconnect;
+    this.fileReconnect = undefined;
+    if (finish) { finish(allowed); }
+  }
+
+  private cancelFileOperation(): void {
+    this.finishFileReconnect(false);
+    this.pickEpoch++;
+    this.preparingFile = '';
+    if (this.passAnswer) {
+      const done = this.passAnswer;
+      this.passAnswer = undefined;
+      done('');
+    }
+  }
+
+  private password(retry: boolean): Promise<string> {
+    this.passwordRetry = retry;
+    this.openPanel('password');
+    return new Promise<string>((resolve: (value: string) => void) => { this.passAnswer = resolve; });
+  }
+
+  private answerPassword(password: string): void {
+    const done = this.passAnswer;
+    this.passAnswer = undefined;
+    this.closePanel();
+    if (done) { done(password); }
+  }
+
+  private async unlockFile(meta: FileMeta, live: () => boolean): Promise<boolean> {
+    const reader = this.tasks.reader;
+    if (!reader) { return false; }
+    let retry = false;
+    while (reader.locked(meta) && live()) {
+      const secret = await this.password(retry);
+      if (!secret || !live()) { return false; }
+      try {
+        await reader.unlock(this.current, meta, secret, live);
+      } catch (error) {
+        if ((error as Error).message !== 'PDF_PASSWORD') { throw error as Error; }
+        retry = true;
+      }
+    }
+    return live() && !reader.locked(meta);
+  }
+
+  private async importFile(file: FileResult, live: () => boolean): Promise<void> {
+    const reader = this.tasks.reader;
+    if (!reader || !live()) { return; }
+    // A picker grant is never published to the archive until the same session can check the file.
+    if (!this.connectionId && !this.apiKey) {
+      this.settings();
+      this.formError = '离开前台后密钥已清除。请重新输入原密钥，继续把附件加到当前草稿。';
+      const allowed = await new Promise<boolean>((resolve: (value: boolean) => void) => { this.fileReconnect = resolve; });
+      if (!live()) { return; }
+      if (!allowed) { this.cancelFileOperation(); return; }
+    }
+    let password = '';
+    for (;;) {
+      try {
+        await reader.inspect(file, password);
+        break;
+      } catch (error) {
+        if (!live()) { return; }
+        if ((error as Error).message !== 'PDF_PASSWORD') { throw error as Error; }
+        password = await this.password(!!password);
+        if (!password || !live()) { return; }
+      }
+    }
+    password = '';
+    if (!live()) { reader.forget(file.meta.id); return; }
+    try {
+      await this.tasks.addFile(this.current, file, live);
+    } catch (error) {
+      reader.forget(file.meta.id);
+      throw error as Error;
+    }
+  }
+
+  private async selectFiles(action: string): Promise<void> {
+    if (this.preparingFile) { return; }
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    const id = this.current;
+    const epoch = ++this.pickEpoch;
+    const owner = this.database?.space;
+    const live = (): boolean => !this.disposed && epoch === this.pickEpoch && id === this.current &&
+      owner === this.database?.space && !this.tasks.background.locked;
+    const remaining = MAX_FILES - this.fileCards.length;
+    this.preparingFile = '正在准备附件…';
+    this.notice = '';
+    try {
+      if (!remaining) { throw new Error('每条消息最多添加 10 个附件。'); }
+      // PasteButton grants access only during this user action. Start the read before any awaits.
+      const paste = action === 'paste' ? pastedPhoto() : undefined;
+      this.closePanel();
+      if (paste) {
+        await this.importFile(await paste, live);
+      } else if (action === 'camera') {
+        const file = await cameraPhoto(context);
+        if (file) { await this.importFile(file, live); }
+      } else {
+        const photo = action === 'album';
+        const uris = await pickFiles(context, photo, remaining);
+        for (let i = 0; i < uris.length && live(); i++) {
+          this.preparingFile = '本机处理中 · ' + (i + 1) + ' / ' + uris.length;
+          try {
+            await this.importFile(await fromSelection(uris[i], photo), live);
+          } catch (error) {
+            if (live()) { this.notice = fileIssue(error as Error); }
+          }
+        }
+      }
+    } catch (error) {
+      if (live() && (error as BusinessError).code !== 13900042) { this.notice = fileIssue(error as Error); }
+    } finally {
+      if (this.panel === 'attachments' && live()) { this.closePanel(); }
+      if (epoch === this.pickEpoch) { this.preparingFile = ''; this.refreshFiles(); }
+    }
+  }
+
+  private setDraftFiles(refs: FileRef[]): boolean {
+    if (this.preparingFile) { return false; }
+    try {
+      this.tasks.draftFiles(this.current, refs);
+      this.notice = '';
+      return true;
+    } catch (error) {
+      this.notice = fileIssue(error as Error);
+      return false;
+    }
+  }
+
+  private reuseFile(ref: FileRef): void {
+    const refs = this.tasks.state(this.current).files;
+    this.setDraftFiles(refs.concat([ref]));
+    this.closePanel();
+  }
+
+  private removeFile(id: string): void {
+    const refs = this.tasks.state(this.current).files.filter((r: FileRef): boolean => r.id !== id);
+    this.setDraftFiles(refs);
+  }
+
+  private async previewFile(ref: FileRef, draft: boolean = false, point: FilePoint = new FilePoint()): Promise<void> {
+    if (this.preparingFile || !this.tasks.files) { return; }
+    const id = this.current;
+    const epoch = ++this.pickEpoch;
+    const live = (): boolean => !this.disposed && this.current === id && this.pickEpoch === epoch && !this.tasks.background.locked;
+    try {
+      const meta = this.tasks.files.meta(id, ref.id);
+      if (!await this.unlockFile(meta, live) || !live()) { return; }
+      this.previewIndex = draft ? this.fileCards.findIndex((c: FileCard): boolean => c.ref.id === ref.id) : -1;
+      this.preview = new FileCard(meta, ref);
+      this.previewPoint = point;
+      this.openPanel('preview');
+    } catch (error) {
+      if (live()) { this.notice = fileIssue(error as Error); }
+    }
+  }
+
+  private openFileCitation(point: FileCitation): void {
+    const ref = sentScope(this.turns).refs.find((r: FileRef): boolean => r.id === point.id);
+    if (ref) { this.previewFile(ref, false, point); }
+    else { this.notice = '原附件不可用。'; }
+  }
+
+  private fileAction(action: string): void {
+    if (!this.preview) { return; }
+    if (action === 'reuse') { this.reuseFile(this.preview.ref); return; }
+    const refs = cloneRefs(this.tasks.state(this.current).files);
+    const at = this.previewIndex;
+    const ref = refs[at];
+    if (!ref || ref.id !== this.preview.ref.id) { return; }
+    let next = at;
+    if (action === 'before' || action === 'after') {
+      next += action === 'before' ? -1 : 1;
+      if (next < 0 || next >= refs.length) { return; }
+      refs.splice(at, 1);
+      refs.splice(next, 0, ref);
+    } else if (action === 'ocr') {
+      ref.ocr = !ref.ocr;
+      if (ref.ocr) { ref.detail = false; }
+    } else if (action === 'detail') {
+      ref.detail = !ref.detail;
+      if (ref.detail) { ref.ocr = false; }
+    }
+    if (this.setDraftFiles(refs)) {
+      this.previewIndex = next;
+      this.preview = new FileCard(this.preview.meta, ref);
+    }
+  }
+
+  private fileNote(position: number): boolean {
+    const q = this.turns[position - 1];
+    return !!q && !this.temporary && !skipSave(q.content) && !skipMemory(q.content) &&
+      /记住|记下|保存记忆|加入记忆|remember/i.test(q.content) &&
+      !!this.turns[position]?.successful && !!this.turns[position]?.fileContext;
+  }
+
+  private reviewNote(turn: Turn): void {
+    this.notePreview = turn.content.replace(/\[F\d+\]|\[S\d+\]/g, '').trim().slice(0, 120);
+    this.noteWarning = '';
+    this.openPanel('fileNote');
+  }
+
+  private async saveFileNote(): Promise<void> {
+    if (!this.memory.enabled()) { this.noteWarning = '请先在个性化设置中开启记忆。'; return; }
+    const issue = await this.writeManual(this.notePreview.trim(), '');
+    if (issue) { this.noteWarning = issue; }
+    else { this.closePanel(); }
+  }
+
+  private async continueBook(retry: boolean = false): Promise<void> {
+    const id = this.current;
+    const job = this.tasks.state(id).job;
+    if (!job) { return; }
+    if (!this.configured) { this.settings(); return; }
+    if (job.unknown && !retry) {
+      this.getUIContext().showAlertDialog({
+        title: '再次请求这一批？', message: '上次结果未知，重新请求可能重复计费。已完成的批次会保留。',
+        primaryButton: { value: '取消', action: () => {} },
+        secondaryButton: { value: '重新请求', action: () => {
+          if (this.current === id && this.tasks.state(id).job === job) { this.continueBook(true); }
+        } }
+      });
+      return;
+    }
+    try {
+      const live = (): boolean => this.current === id && this.tasks.state(id).job === job && !this.disposed && !this.hidden;
+      for (const card of this.cardsFor(job.plan.files)) {
+        if (!await this.unlockFile(card.meta, live)) { return; }
+      }
+      if (!await this.tasks.resumeReading(id, retry)) { this.notice = '请检查原连接、模型和屏幕状态后重试。'; }
+    } catch (error) { this.notice = fileIssue(error as Error); }
+  }
+
+  private async submit(picked: string = '', interrupt: boolean = false, approved?: ReadingPlan, textOnly: boolean = false): Promise<void> {
+    const files = cloneRefs(this.tasks.state(this.current).files);
+    const withFiles = files.length > 0;
+    if (this.writing && !this.draft.trim() && !withFiles) {
       this.tasks.stop(this.current);
       return;
     }
-    if (this.hidden || this.vaultBusy || !this.draft.trim()) {
+    if (this.hidden || this.vaultBusy || this.preparingFile || (!this.draft.trim() && !withFiles)) {
       return;
     }
     if (this.unknown >= 0) {
@@ -1937,19 +2276,73 @@ struct Index {
       return;
     }
     const cmd = localAction(this.draft.trim());
-    if (!skipMemory(this.draft) && !skipSave(this.draft) && (cmd.action === 'list' || cmd.action === 'forget')) {
+    if (!withFiles && !skipMemory(this.draft) && !skipSave(this.draft) && (cmd.action === 'list' || cmd.action === 'forget')) {
       this.handleLocal(this.draft.trim(), this.apiKey);
       return;
     }
     const epoch = this.lifecycle;
     const origin = this.current;
+    const original = this.draft;
+    const stamp = this.pickEpoch;
+    const live = (): boolean => epoch === this.lifecycle && !this.hidden && !this.disposed && this.current === origin &&
+      this.draft === original && stamp === this.pickEpoch && sameRefs(files, this.tasks.state(origin).files);
+    const prior = withFiles ? this.fileCards : this.priorCards();
+    const scope = sentScope(this.turns.concat([new Turn('user', original)]));
+    const selected = withFiles ? prior : fileTargets(prior, scope, original);
+    const related = withFiles || !!selected.length || (!!prior.length && continuesFileAnswer(scope, original));
+    if (withFiles && prior.length !== files.length) { this.notice = '附件已失效，请重新选择。'; return; }
+    if (related && this.tasks.reader) {
+      if (!this.configured && !this.connectionId && !this.apiKey) { this.settings(); return; }
+      try {
+        for (const card of selected) {
+          if (this.tasks.reader.locked(card.meta) && !await this.unlockFile(card.meta, live)) { return; }
+        }
+        if (!live()) { return; }
+        if (!textOnly && this.tasks.capabilities.imageState(this.config) === 'rejected' &&
+          selected.some((c: FileCard): boolean => (c.meta.kind === 'image' || c.meta.kind === 'pdf') && !c.ref.ocr)) {
+          this.getUIContext().showAlertDialog({
+            title: '仅发送识别文字？', message: '此模型之前拒绝过含图片的请求。文字识别可能遗漏颜色、图表和公式。也可以返回更换模型。',
+            primaryButton: { value: '取消', action: () => {} },
+            secondaryButton: { value: '仅文字', action: () => { if (live()) { this.submit(picked, interrupt, approved, true); } } }
+          });
+          return;
+        }
+        if (!approved && fullReading(original) && selected.some((c: FileCard): boolean => isDocument(c.meta.kind))) {
+          if (selected.some((c: FileCard): boolean => c.meta.kind === 'image')) {
+            this.notice = '全文阅读请单独发送文档，图片可以另发一条。';
+            return;
+          }
+          this.preparingFile = '正在本机估算阅读批次…';
+          const refs = cloneRefs(selected.map((c: FileCard): FileRef => c.ref));
+          if (textOnly) { refs.forEach((r: FileRef) => { r.ocr = true; }); }
+          const plan = await planReading(this.tasks.reader, origin, refs, live,
+            (s: string) => { if (live()) { this.preparingFile = s; } });
+          if (!live()) { return; }
+          if (plan.batches.length > 1) {
+            this.getUIContext().showAlertDialog({
+              title: '开始全文阅读？', message: readingEstimate(plan),
+              primaryButton: { value: '暂不阅读', action: () => {} },
+              secondaryButton: { value: '开始阅读', action: () => {
+                if (live()) { this.submit(picked, interrupt, plan, textOnly); }
+              } }
+            });
+            return;
+          }
+          approved = plan;
+        }
+      } catch (error) {
+        if (live()) { this.notice = fileIssue(error as Error); }
+        return;
+      } finally {
+        if (this.pickEpoch === stamp) { this.preparingFile = ''; }
+      }
+    }
     let key = this.apiKey;
     if (this.connectionId) {
       this.vaultBusy = true;
-      const original = this.draft;
       try {
         const record = await this.vault.load(this.connectionId, this.config);
-        if (epoch !== this.lifecycle || this.hidden || original !== this.draft || origin !== this.current ||
+        if (!live() ||
           record.destination !== endpoint(this.config)) {
           return;
         }
@@ -1971,7 +2364,7 @@ struct Index {
         this.vaultBusy = false;
       }
     }
-    if (this.handleLocal(this.draft.trim(), key)) {
+    if (!related && this.handleLocal(this.draft.trim(), key)) {
       return;
     }
     if (!key) {
@@ -1992,7 +2385,7 @@ struct Index {
     const permission = webPermission(message);
     const enabled = this.config.responses && this.config.autoWeb !== false && !this.webPaused;
     const webCapable = enabled && permission !== 'blocked' && (!this.temporary || permission === 'explicit') &&
-      cmd.action === 'chat' && message === this.draft.trim() && this.ordinaryOnce !== message;
+      cmd.action === 'chat' && message === this.draft.trim() && (!message || this.ordinaryOnce !== message);
     if (permission === 'explicit' && !enabled && this.ordinaryOnce !== message && cmd.action === 'chat') {
       this.notice = this.webPaused ? '服务拒绝过搜索请求，可保存连接设置后再试。' :
         (this.config.responses ? '自动联网搜索已关闭。可在「模型与连接」中开启。' : '此连接不支持搜索，需使用 Responses。');
@@ -2005,11 +2398,14 @@ struct Index {
       this.ordinaryOnce !== message;
     const q = new QueueMessage();
     q.text = message;
+    q.files = files;
+    q.reading = approved;
+    q.textOnlyFiles = textOnly;
     q.thread = this.current || new Thread().id;
     q.space = this.database?.space ?? this.config.base;
     q.config = new Settings(this.config.base, this.config.model, this.config.responses, this.config.stream);
     q.config.autoWeb = this.config.autoWeb;
-    q.web = webCapable;
+    q.web = webCapable && !approved;
     q.memory = memoryAllowed;
     q.history = memoryAllowed && this.scope.history;
     q.automatic = memoryAllowed && this.scope.automatic && !skipSave(message);
@@ -2020,6 +2416,7 @@ struct Index {
     this.resetSearch();
     clearTimeout(this.draftTimer);
     this.current = q.thread;
+    this.fileCards = [];
     this.tasks.view(this.current, !this.panel);
     this.draft = '';
     this.notice = '';
@@ -2039,6 +2436,8 @@ struct Index {
       if (this.current === q.thread && !this.draft) {
         this.draft = message;
         this.current = origin;
+        this.refreshFiles();
+        this.tasks.view(this.current, !this.panel);
       }
       this.diskWarning = '未能提交消息，请检查连接和本机空间。';
     } finally {
@@ -2082,6 +2481,8 @@ struct Index {
     try {
       if (retry && this.turns[this.unknown]?.role === 'user') {
         this.onDraft(this.turns[this.unknown].content);
+        const files = this.turns[this.unknown].files;
+        if (files?.length && !this.fileCards.length) { this.tasks.draftFiles(this.current, files); }
       }
       this.tasks.acknowledge(this.current);
       this.closePanel();
@@ -2179,7 +2580,12 @@ struct Index {
         ForEach(this.turns, (turn: Turn, index: number) => {
           ListItem() {
             if (turn.role === 'user') {
-              Row() {
+              Column({ space: 6 }) {
+                if (turn.files?.length) {
+                  FileStrip({ cards: this.cardsFor(turn.files ?? []), thumbnail: (id: string): string => this.fileThumb(id),
+                    onPreview: (ref: FileRef) => { this.previewFile(ref); } })
+                }
+                if (turn.content) {
                 Text(turn.content).fontSize(16).lineHeight(24).fontColor($r('app.color.ink')).copyOption(CopyOptions.LocalDevice)
                   .backgroundColor($r('app.color.surface')).borderRadius(21).padding({ left: 16, right: 16, top: 10, bottom: 10 })
                   .constraintSize({ maxWidth: '86%' })
@@ -2187,7 +2593,8 @@ struct Index {
                     this.widths.set(this.current + '/' + index, Number(area.width));
                     this.scheduleField();
                   })
-              }.width('100%').justifyContent(FlexAlign.End)
+                }
+              }.width('100%').alignItems(HorizontalAlign.End)
             } else {
               Column({ space: 6 }) {
                 this.ReplyDetails(index)
@@ -2201,9 +2608,10 @@ struct Index {
                     .backgroundColor($r('app.color.surface')).fontColor($r('app.color.source'))
                     .onClick(() => this.explore('refs', '', turn))
                 }
-                if (turn.search) {
+                if (turn.search || turn.fileCitations?.length) {
                   SearchReply({
-                    content: turn.content, info: turn.search,
+                    content: turn.content, info: turn.search ?? new SearchInfo(), web: !!turn.search, files: turn.fileCitations ?? [],
+                    onFile: (point: FileCitation) => this.openFileCitation(point),
                     onVisit: (item: SourceLink) => this.openSource(item),
                     onList: (info: SearchInfo) => this.showSources(info)
                   })
@@ -2211,6 +2619,11 @@ struct Index {
                   FormulaReply({ content: turn.content })
                 } else {
                   this.Reply(turn.content)
+                }
+                if (this.fileNote(index)) {
+                  Button('预览并确认要记住的内容').fontSize(13).height(36)
+                    .fontColor($r('app.color.source')).backgroundColor($r('app.color.surface'))
+                    .onClick(() => this.reviewNote(turn))
                 }
                 if (turn.successful === false) {
                   Text(turn.interrupted === 'cut' ? '已被打断 · 仅供插话参考' : '未完成 · 不计入上下文').fontSize(12).fontColor($r('app.color.secondary'))
@@ -2299,12 +2712,27 @@ struct Index {
         Button('↓  返回最新消息').height(36).fontSize(13).fontColor($r('app.color.ink'))
           .backgroundColor($r('app.color.surface')).onClick(() => this.bottom(true))
       }
+      if (this.bookStatus) {
+        Row({ space: 6 }) {
+          Text(this.bookWaiting ? '阅读排队中' : (this.bookPausing ? '本批完成后暂停' : this.bookStatus))
+            .fontSize(12).fontColor($r('app.color.source')).layoutWeight(1).maxLines(2)
+          if (this.bookPaused && !this.bookWaiting) {
+            Button('继续阅读').height(36).fontSize(13).fontColor($r('app.color.source')).backgroundColor(Color.Transparent)
+              .onClick(() => { this.continueBook(); })
+          } else {
+            Button('暂停').height(36).fontSize(13).fontColor($r('app.color.source')).backgroundColor(Color.Transparent)
+              .enabled(!this.bookPausing).onClick(() => this.tasks.pauseReading(this.current))
+          }
+          Button('停止').height(36).fontSize(13).fontColor($r('app.color.warning')).backgroundColor(Color.Transparent)
+            .onClick(() => this.tasks.stopReading(this.current))
+        }.width('100%').padding({ left: 10 }).borderRadius(15).backgroundColor($r('app.color.surface'))
+      }
       if (this.queue.length || this.unknown >= 0) {
         Row({ space: 10 }) {
           Text(this.unknown >= 0 ? '上次请求结果未知' :
             (this.pausedQueue ? '队列暂停' : '待发送 ' + this.queue.length)).fontSize(13)
             .fontColor(this.pausedQueue || this.unknown >= 0 ? $r('app.color.warning') : $r('app.color.source'))
-          Text(this.queue[0]?.text ?? '点击查看').fontSize(13).maxLines(1).layoutWeight(1)
+          Text(this.queue[0]?.text || (this.queue[0]?.files?.length ? this.queue[0].files.length + ' 个附件' : '点击查看')).fontSize(13).maxLines(1).layoutWeight(1)
             .fontColor($r('app.color.secondary')).textOverflow({ overflow: TextOverflow.Ellipsis })
           Text('管理  ›').fontSize(13).fontColor($r('app.color.ink'))
         }.width('100%').height(38).padding({ left: 12, right: 12 }).borderRadius(16)
@@ -2322,7 +2750,22 @@ struct Index {
   @Builder
   InputBar() {
     Column({ space: 8 }) {
+      if (this.preparingFile) {
+        Row({ space: 8 }) {
+          LoadingProgress().height(20).width(20).color($r('app.color.source'))
+          Text(this.preparingFile).fontSize(13).fontColor($r('app.color.secondary')).layoutWeight(1)
+          Button('取消').fontColor($r('app.color.source')).backgroundColor(Color.Transparent)
+            .height(36).fontSize(14).onClick(() => this.cancelFileOperation())
+        }.width('100%').padding({ left: 10 })
+      }
+      if (this.fileCards.length) {
+        FileStrip({ cards: this.fileCards, removable: true, disabled: !!this.preparingFile,
+          thumbnail: (id: string): string => this.fileThumb(id),
+          onPreview: (ref: FileRef) => { this.previewFile(ref, true); },
+          onRemove: (id: string) => this.removeFile(id) })
+      }
       Composer({ text: this.draft, writing: this.writing, canInterrupt: this.canInterrupt, haptics: this.haptics,
+        count: this.fileCards.length, busy: !!this.preparingFile, onAddFiles: () => this.attachMenu(),
         onDraft: (value: string) => this.onDraft(value),
         onSend: (interrupt: boolean) => { this.submit('', interrupt); },
         onStop: () => this.tasks.stop(this.current)
@@ -2400,7 +2843,7 @@ struct Index {
           Row({ space: 10 }) {
             Button('跳过这条').fontSize(14).onClick(() => this.resolveUnknown(false))
               .backgroundColor($r('app.color.launch_background')).fontColor($r('app.color.ink'))
-            Button('放回输入框').fontSize(14).enabled(!this.draft.trim()).onClick(() => this.resolveUnknown(true))
+            Button('放回输入框').fontSize(14).enabled(!this.draft.trim() && !this.fileCards.length).onClick(() => this.resolveUnknown(true))
               .backgroundColor($r('app.color.ink')).fontColor($r('app.color.launch_background'))
           }.width('100%')
         }.width('100%').padding(14).backgroundColor($r('app.color.surface')).borderRadius(16)
@@ -2414,7 +2857,8 @@ struct Index {
         Row({ space: 10 }) {
           Button('取消').backgroundColor($r('app.color.surface')).fontColor($r('app.color.ink'))
             .onClick(() => { this.editingId = ''; this.editingText = ''; })
-          Button('保存修改').enabled(!!this.editingText.trim()).fontColor($r('app.color.launch_background'))
+          Button('保存修改').enabled(!!this.editingText.trim() ||
+            this.queue.some((queued: QueueMessage): boolean => queued.id === this.editingId && !!queued.files?.length)).fontColor($r('app.color.launch_background'))
             .backgroundColor($r('app.color.ink')).onClick(() => { this.saveEdit(); })
         }.width('100%').justifyContent(FlexAlign.End)
       }
@@ -2425,7 +2869,7 @@ struct Index {
               Row() {
                 Text((i + 1) + '  ·  ' + item.config.model).fontSize(13).fontColor($r('app.color.secondary'))
                   .layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-                Button('编辑').fontSize(13).fontColor($r('app.color.source')).backgroundColor(Color.Transparent)
+                Button('编辑').enabled(!item.reading).fontSize(13).fontColor($r('app.color.source')).backgroundColor(Color.Transparent)
                   .onClick(() => { this.editingId = item.id; this.editingText = item.text; this.queueError = ''; })
                 Button('撤回').fontSize(13).fontColor($r('app.color.warning')).backgroundColor(Color.Transparent)
                   .onClick(() => {
@@ -2439,12 +2883,18 @@ struct Index {
                     }
                   })
               }.width('100%')
-              Text(item.text).fontSize(16).lineHeight(24).fontColor($r('app.color.ink')).width('100%')
+              if (item.files?.length) {
+                Text(item.files.length + ' 个附件' + (item.reading ? ' · 全文阅读' : '')).fontSize(13)
+                  .fontColor($r('app.color.source')).width('100%')
+                FileStrip({ cards: this.cardsFor(item.files), thumbnail: (id: string): string => this.fileThumb(id),
+                  onPreview: (ref: FileRef) => { this.previewFile(ref); } })
+              }
+              Text(item.text || '分析附件').fontSize(16).lineHeight(24).fontColor($r('app.color.ink')).width('100%')
             }.width('100%').padding(14).backgroundColor($r('app.color.surface')).borderRadius(16)
           }
         }, (item: QueueMessage, i: number): string => item.id + '-' + i + item.text)
       }.layoutWeight(1).width('100%')
-      if (this.queue.length && this.pausedQueue && this.unknown < 0 && !this.writing) {
+      if (this.queue.length && this.pausedQueue && this.unknown < 0 && !this.writing && !this.bookPaused) {
         Button('继续队列').width('100%').height(46).backgroundColor($r('app.color.ink'))
           .fontColor($r('app.color.launch_background')).onClick(() => { this.resumeQueue(); })
       } else if (!this.queue.length && this.unknown < 0) {
@@ -2642,7 +3092,32 @@ struct Index {
       if (this.petReady && this.petFits && this.petPrefs.enabled && !this.panel) {
         PetLayer({ controller: this.tasks.pet, field: this.petField, petSize: this.petPrefs.size, onEnvelope: () => this.envelope() })
       }
-      if (this.panel === 'history') {
+      if (this.panel === 'attachments') {
+        AttachmentSheet({ prior: this.priorFiles, temporary: this.temporary, onClose: () => this.closePanel(),
+          onChoose: (action: string) => { this.selectFiles(action); }, onReuse: (ref: FileRef) => this.reuseFile(ref) })
+      } else if (this.panel === 'preview' && this.preview) {
+        FilePreview({ reader: this.tasks.reader, card: this.preview, thread: this.current, point: this.previewPoint,
+          draft: this.previewIndex >= 0, index: this.previewIndex, count: this.fileCards.length,
+          onAction: (action: string) => this.fileAction(action), onClose: () => this.closePanel() })
+      } else if (this.panel === 'password') {
+        PasswordSheet({ retry: this.passwordRetry, onAnswer: (password: string) => this.answerPassword(password) })
+      } else if (this.panel === 'fileNote') {
+        Column({ space: 14 }) {
+          Text('确认加入长期记忆').fontSize(22).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink')).width('100%')
+          Text('请核对或编辑以下内容。保存后，其他普通对话可以使用这条记忆。')
+            .fontSize(14).lineHeight(21).width('100%').fontColor($r('app.color.secondary'))
+          TextArea({ text: this.notePreview }).maxLength(120).height(150).fontColor($r('app.color.ink'))
+            .backgroundColor($r('app.color.surface')).onChange((v: string) => { this.notePreview = v; })
+          if (this.noteWarning) {
+            Text(this.noteWarning).fontSize(14).fontColor($r('app.color.warning'))
+          }
+          Row({ space: 12 }) {
+            Button('取消').fontColor($r('app.color.ink')).backgroundColor($r('app.color.surface')).onClick(() => this.closePanel())
+            Button('确认保存').enabled(!!this.notePreview.trim() && !this.vaultBusy).fontColor($r('app.color.launch_background'))
+              .backgroundColor($r('app.color.ink')).onClick(() => { this.saveFileNote(); })
+          }.width('100%').justifyContent(FlexAlign.End)
+        }.height('100%').width('100%').justifyContent(FlexAlign.Center).padding(22).backgroundColor($r('app.color.launch_background'))
+      } else if (this.panel === 'history') {
         this.HistoryDrawer()
       } else if (this.panel === 'pet') {
         PetSettings({ prefs: this.petPrefs, alerts: this.alertPrefs, allowed: this.allowedNotifications,

@@ -203,7 +203,7 @@ def browser(n):
     return page
 
 
-def computer(n):
+def computer(n, screen=None):
     """A three-quarter view from behind her shoulder. The hinge is the common edge
     of the tilted display and the deck that projects toward the left foreground."""
     f = blank()
@@ -220,7 +220,7 @@ def computer(n):
     d.polygon([(27,42),(33,44),(30,46),(24,44)], fill='#A6AFCE')
     d.line([(17,43),(36,50)], fill='#A6AFCE')
     # Keep text pixel sharp by shearing whole columns, then whole rows.
-    page = browser(n)
+    page = browser(n) if screen is None else screen
     for x in range(22):
         for y in range(22):
             if x in (0, 21) and y == 0:
@@ -261,7 +261,7 @@ def reader(n, hanging):
     return mv(shell,int(4 <= n <= 8),(9 if hanging else 11)-breeze(n))
 
 
-def laptop(n, pose='floor'):
+def laptop(n, pose='floor', screen=None):
     """The paws, gaze, hinge and screen all use the same local coordinates."""
     f = blank()
     side, hanging = pose == 'left', pose == 'top'
@@ -283,7 +283,7 @@ def laptop(n, pose='floor'):
     else:
         for i,x in enumerate((9,15,21,26)):
             leg(f,p,[(12+i*4,34,3),(x,41+(i%2),2),(x-2+breeze(n+i*2),45+(i%2)*2,2)])
-    f.alpha_composite(computer(n))
+    f.alpha_composite(computer(n,screen))
     tap = (0,2,0,2,0,1,1,1,2,1,0,0)
     left, right = tap[n], tap[(n+1)%12]
     far = [(20,30,2),(23,37,2),(29,36,2)]

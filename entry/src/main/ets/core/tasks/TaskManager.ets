@@ -1,6 +1,14 @@
+import { ReadingJob, readingBody } from '../files/ReadingJob';
+import { readBatch, readingEvidence } from '../files/ReadingPlan';
+import { fileSecret } from '../files/FileText';
+import { Transport } from '../Transport';
+import { FileCapabilities } from '../files/FileWire';
+import { FileSession, sentScope } from '../files/FileSession';
+import { AttachmentStore } from '../files/AttachmentStore';
+import { DocumentReader } from '../files/DocumentReader';
+import { FileRef, FileResult, FilePacket, FilePage, fileIssue, cloneRefs } from '../files/FileTypes';
 import { PetController } from '../pet/PetController';
 import { loadPet, savePet } from '../pet/PetPreferences';
-import { TaskEvent } from './TaskTypes';
 import { common } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { AgentRunner } from '../agent/AgentRunner';
@@ -18,7 +26,7 @@ import { RecallCard } from '../MemoryRetriever';
 import { BackgroundManager } from './BackgroundManager';
 import { NotificationManager } from './NotificationManager';
 import { TaskJournal } from './TaskJournal';
-import { TaskEvents, ChatTask, MemoryPrompt, QueueMessage, ReplyLink, ReplyMemory, ConversationState,
+import { TaskEvent, TaskEvents, redactReply, ChatTask, MemoryPrompt, QueueMessage, ReplyLink, ReplyMemory, ConversationState,
   MAX_RUNNING, TEMPORARY_ID, canStoreText } from './TaskTypes';
 
 // Ability lifetime. Only this object admits a new turn or a continuation to the network.
@@ -32,6 +40,9 @@ export class TaskManager {
   engine?: MemoryEngine;
   vault: CredentialStore = new CredentialStore();
   db?: MemoryDatabase;
+  files?: AttachmentStore;
+  reader?: DocumentReader;
+  capabilities: FileCapabilities = new FileCapabilities();
   private journal?: TaskJournal;
   private opening?: Promise<MemoryDatabase>;
   private states: Map<string, ConversationState> = new Map<string, ConversationState>();
@@ -56,6 +67,7 @@ export class TaskManager {
   constructor() {
     this.events.listen((event: TaskEvent) => this.petEvent(event));
     this.background.onLock = () => {
+      this.reader?.lock();
       this.sessionKey = '';
       this.checkpoint();
       this.events.emit('lock', '');
@@ -116,7 +128,9 @@ export class TaskManager {
     }
     if (!this.db) {
       this.db = db;
-      this.journal = new TaskJournal(db);
+      this.files = new AttachmentStore(db);
+      this.reader = new DocumentReader(this.files, context.cacheDir ?? context.filesDir);
+      this.journal = new TaskJournal(db, this.files);
       this.notifications.attach(context, db);
       this.pet.configure(loadPet(db), Date.now(), true);
       this.petLoaded = true;
@@ -129,16 +143,19 @@ export class TaskManager {
   }
 
   // Reattaching a view must not replace the memory engine or mark live requests as unknown.
-  connect(config: Settings, alias: string, session: string, reset: boolean = false): void {
+  connect(config: Settings, alias: string, session: string, reset: boolean = false, sameIdentity: boolean = false): void {
     const space = this.db?.space ?? config.base;
-    const changed = !this.attached || space !== this.space || this.alias !== alias ||
-      endpoint(config) !== endpoint(this.config) || reset;
+    const changed = !this.attached || space !== this.space || endpoint(config) !== endpoint(this.config) ||
+      (!sameIdentity && (this.alias !== alias || reset));
     this.config = config;
     this.alias = alias;
     this.sessionKey = this.background.foreground && !this.background.locked ? session : '';
     if (!changed) {
       return;
     }
+    this.reader?.lock();
+    this.files?.clearTemporary();
+    this.capabilities.clear();
     this.attached = true;
     this.space = space;
     this.states.clear();
@@ -177,7 +194,7 @@ export class TaskManager {
 
   all(): ConversationState[] {
     return Array.from(this.states.values()).filter((c: ConversationState): boolean =>
-      !!c.active || c.queue.items.length > 0 || c.unread.length > 0 || !!c.failure ||
+      !!c.active || !!c.job || c.queue.items.length > 0 || c.unread.length > 0 || !!c.failure ||
       c.confirmations.length > 0 || c.unknown >= 0);
   }
 
@@ -192,7 +209,7 @@ export class TaskManager {
   }
 
   hasWork(): boolean {
-    return this.all().some((c: ConversationState): boolean => !!c.active || !!c.queue.first());
+    return this.all().some((c: ConversationState): boolean => !!c.active || !!c.job?.ready || !!c.queue.first());
   }
 
   unread(): ReplyLink[] {
@@ -278,13 +295,48 @@ export class TaskManager {
     this.save(c);
   }
 
+  async addFile(id: string, file: FileResult, live: () => boolean): Promise<void> {
+    const state = this.state(id);
+    if (!this.files || this.disposed) { throw new Error('本机加密存档不可用。'); }
+    const ready = (): boolean => !this.disposed && !this.background.locked && this.states.get(id) === state && live();
+    if (!ready()) { throw new Error('已取消导入。'); }
+    let secret = this.sessionKey;
+    if (this.alias) {
+      try {
+        const record = await this.vault.load(this.alias, this.config);
+        secret = record.value;
+        record.value = '';
+      } catch {
+        throw new Error('请解锁手机并检查当前连接后再添加文件。');
+      }
+    }
+    if (!secret || !ready()) { throw new Error('连接已变化，请重新选择。'); }
+    // Inspect the decoded stream across block boundaries, including UTF-16 and GB18030 files.
+    const unsafe = file.meta.name.includes(secret) || fileSecret(file.meta.name) ||
+      (file.pages.length > 0 && file.pages.map((p: FilePage): string => p.text).join('').includes(secret));
+    secret = '';
+    if (unsafe) { throw new Error('文件中可能包含凭据，请先移除敏感信息。'); }
+    state.files = await this.files.add(id, file, ready);
+    this.events.emit('attachments', id);
+  }
+
+  draftFiles(id: string, refs: FileRef[]): void {
+    if (!this.files || this.disposed) { throw new Error('本机加密存档不可用。'); }
+    const state = this.state(id);
+    this.files.draft(id, refs);
+    this.forgetUnused(id, state.files);
+    state.files = cloneRefs(refs);
+    this.events.emit('attachments', id);
+  }
+
   private eligible(q: QueueMessage): boolean {
     return q.space === this.space && q.connection === this.alias &&
       (!this.db || this.space === this.db.space) && endpoint(q.config) === endpoint(this.config);
   }
 
   async enqueue(item: QueueMessage, interrupt: boolean, initialKey: string, fromBlank: boolean = false): Promise<void> {
-    if (this.disposed || this.frozen || !this.eligible(item) || !canStoreText(item.text, initialKey) || !item.text.trim()) {
+    if (this.disposed || this.frozen || !this.eligible(item) || !canStoreText(item.text, initialKey) ||
+      (!item.text.trim() && !item.files?.length) || (item.files?.length && !this.files)) {
       throw new Error('Cannot submit message');
     }
     const c = this.state(item.thread);
@@ -301,12 +353,16 @@ export class TaskManager {
         blank.revision++;
         blank.editing = undefined;
         blank.draft = '';
+        blank.files = [];
       }
+    } else if (item.files?.length) {
+      this.files?.enqueue(item.thread, item.id, item.files, false);
     }
+    c.files = [];
     c.revision++;
     c.editing = undefined;
     c.draft = '';
-    if (c.queue.items.length === 0 && c.unknown < 0 && !previous) {
+    if (c.queue.items.length === 0 && c.unknown < 0 && !previous && !c.job) {
       c.queue.paused = '';
     }
     c.queue.insert(item);
@@ -326,7 +382,7 @@ export class TaskManager {
     }
     const ready: QueueMessage[] = [];
     this.states.forEach((c: ConversationState) => {
-      const q = c.queue.first();
+      const q = c.job ? (c.job.ready ? c.job.item : undefined) : c.queue.first();
       if (!c.active && q && c.unknown < 0) {
         ready.push(q);
       }
@@ -336,10 +392,14 @@ export class TaskManager {
     for (let i = 0; i < ready.length && this.running() < MAX_RUNNING; i++) {
       const q = ready[i];
       const c = this.state(q.thread);
-      if (c.active || c.queue.first() !== q) {
+      if (c.active || (c.job ? c.job.item !== q || !c.job.ready : c.queue.first() !== q)) {
         continue;
       }
-      if (!this.eligible(q) || (!this.alias && !this.sessionKey)) {
+      if (!this.eligible(q) || (!this.alias && !this.sessionKey) || (c.job && q.config.model !== this.config.model)) {
+        if (c.job) {
+          c.job.ready = false;
+          c.issue = '请切回原连接和模型后继续阅读。';
+        }
         c.queue.paused = '连接已更改，请检查连接后继续';
         this.save(c);
         this.events.emit('paused', c.id);
@@ -355,7 +415,18 @@ export class TaskManager {
           this.stop(c.id, 'timeout');
         }
       }, 180000);
-      starts.push(this.start(task, q.id === immediate ? key : ''));
+      if (c.job?.ready) {
+        task.job = c.job;
+        task.job.ready = false;
+        c.job = undefined;
+        c.queue.paused = '';
+        task.question = task.job.question;
+        task.began = true;
+        task.turns = c.id === TEMPORARY_ID ? c.volatileTurns.slice() : (this.db?.readTurns(c.id) ?? []);
+        starts.push(this.runReading(task));
+      } else {
+        starts.push(this.start(task, q.id === immediate ? key : ''));
+      }
     }
     key = '';
     if (starts.length) {
@@ -379,6 +450,7 @@ export class TaskManager {
     if (!this.live(task)) {
       return;
     }
+    if (task.job) { clearTimeout(task.deadline); }
     task.waiting = next;
     this.stage(task, 'suspended');
     this.releaseIfIdle();
@@ -489,16 +561,51 @@ export class TaskManager {
       task.question = task.turns.length;
       const question = new Turn('user', item.text);
       question.at = Date.now();
-      question.mode = item.automatic ? 'ordinary' : 'private';
+      if (item.files?.length) {
+        this.files?.validate(c.id, item.files);
+        question.files = cloneRefs(item.files);
+        if (item.textOnlyFiles) {
+          question.files.forEach((r: FileRef) => { r.ocr = true; r.detail = false; });
+        }
+      }
       task.turns.push(question);
+      const access = sentScope(task.turns, item.cutAt);
+      if (item.reading) {
+        if (!this.reader || !this.journal || !item.reading.files.length || !item.reading.batches.length ||
+          item.reading.files.some((ref: FileRef): boolean => !access.refs.some((r: FileRef): boolean => ref.id === r.id))) {
+          throw new Error('阅读授权已失效。');
+        }
+        task.job = new ReadingJob(item, task.question);
+        item.automatic = false;
+        item.memory = false;
+        item.web = false;
+      } else if (access.refs.length && this.reader) {
+        const session = new FileSession(this.reader, c.id, access, item.config, this.capabilities, !!item.textOnlyFiles,
+          (): boolean => this.live(task) && !task.stopping, (stage: string) => this.stage(task, stage));
+        if (session.applies(item.text)) {
+          // Only actual attachment turns bypass indexing and automatic memory.
+          item.automatic = false;
+          task.scope.automatic = false;
+          item.suggest = false;
+          task.files = session;
+        }
+      }
+      if (task.files || task.job) { question.fileContext = true; }
+      question.mode = item.automatic ? 'ordinary' : 'private';
       if (!temporary && this.journal) {
         this.journal.begin(task);
       } else {
+        if (item.files?.length) { this.files?.begin(c.id, item.id, item.files, task.question); }
         c.volatileTurns = task.turns.slice();
       }
       task.began = true;
       c.queue.remove(item.id);
       this.events.emit('begin', c.id, 'prepare');
+      if (task.job) {
+        initial = '';
+        await this.runReading(task);
+        return;
+      }
       if (item.memory && this.engine) {
         task.recall = await this.engine.prepare(item.text, c.id, initial, item.picked, item.agent, item.history);
         task.request.selected = task.recall.selected;
@@ -513,6 +620,16 @@ export class TaskManager {
         task.tools = new MemorySession(this.db, task.scope, c.id, item.text, task.recall,
           (value: string): boolean => !task.runner?.protects(value) && recallSafe(value, '', blocks));
       }
+      if (task.files) {
+        initial = '';
+        try {
+          await task.files.prepare(item.text);
+        } catch (error) {
+          this.finish(task, '', fileIssue(error as Error), false);
+          return;
+        }
+        if (!this.live(task)) { return; }
+      }
       if (this.db) {
         initial = '';
         await this.resumeCall(task, 'model', (key: string) => this.launch(task, key));
@@ -524,6 +641,157 @@ export class TaskManager {
       this.finish(task, '', task.began ? '准备本次对话失败，请检查本机记忆与连接。' : '无法保存消息，已暂停队列。', false);
     } finally {
       initial = '';
+    }
+  }
+
+  private armReading(task: ChatTask): void {
+    clearTimeout(task.deadline);
+    task.started = Date.now();
+    task.http = 0;
+    task.deadline = setTimeout(() => {
+      if (this.live(task)) { this.stop(task.item.thread, 'timeout'); }
+    }, 180000);
+  }
+
+  private async runReading(task: ChatTask): Promise<void> {
+    const job = task.job;
+    const reader = this.reader;
+    const jobs = this.journal?.jobs;
+    if (!this.live(task) || !job || !reader || !jobs) { return; }
+    const id = task.item.thread;
+    if (job.pause) { this.holdReading(task, '全文阅读已暂停。', false); return; }
+    if (!this.background.available()) {
+      this.wait(task, () => { this.runReading(task); });
+      return;
+    }
+    this.armReading(task);
+    this.events.emit('progress', id);
+    try {
+      const batch = job.plan.batches[job.at];
+      let packet: FilePacket;
+      if (batch.kind === 'read') {
+        packet = await readBatch(reader, id, job.plan, job.at, task.item.text,
+          (): boolean => this.live(task) && !task.stopping, (stage: string) => this.stage(task, stage));
+      } else {
+        this.stage(task, 'files');
+        packet = jobs.combine(job);
+      }
+      if (!this.live(task)) { return; }
+      if (job.pause) { this.holdReading(task, '全文阅读已暂停。', false); return; }
+      if (packet.images.reduce((total: number, v: string): number => total + v.length, 0) > 20 * 1024 * 1024) {
+        throw new Error('本批页面图过大，请分开阅读。');
+      }
+      await this.resumeCall(task, 'model', (key: string) => {
+        if (!this.live(task) || job.pause) { return; }
+        if (packet.text.includes(key) || fileSecret(packet.text)) {
+          this.holdReading(task, '本批资料可能包含凭据，已停止发送。', false);
+          return;
+        }
+        const body = readingBody(task.item.config, job, packet);
+        const request = new Transport((text: string) => {
+          if (job.last() && this.live(task) && job.request === request) {
+            task.partial = redactReply(text, key, true);
+            this.stage(task, 'write');
+            this.events.emit('text', id);
+          }
+        }, (text: string, error: string, refused: boolean) => {
+          if (!this.live(task) || job.request !== request) { return; }
+          job.request = undefined;
+          this.capabilities.observe(task.item.config, packet.images.length > 0, false, request.searchCode());
+          const summary = redactReply(text, key, !!error);
+          key = '';
+          if (error || refused || !summary.trim()) {
+            const unknown = !request.searchCode() || request.searchCode() < 400;
+            this.holdReading(task, error || '未得到本批有效回复，请确认后继续。', unknown);
+          } else if (job.last()) {
+            this.finish(task, summary, '', false);
+          } else {
+            try {
+              jobs.checkpoint(job, summary);
+              this.runReading(task);
+            } catch {
+              this.holdReading(task, '批次进度未能保存，未自动重发。', true);
+            }
+          }
+        });
+        jobs.before(job);
+        job.request = request;
+        if (batch.kind !== 'read') { this.stage(task, 'files'); }
+        request.startPayload(task.item.config, key, body);
+      });
+    } catch (error) {
+      this.holdReading(task, fileIssue(error as Error), job.pending);
+    }
+  }
+
+  private holdReading(task: ChatTask, reason: string, unknown: boolean): void {
+    const job = task.job;
+    if (!job || !this.live(task)) { return; }
+    const c = this.state(task.item.thread);
+    clearTimeout(task.deadline);
+    task.waiting = undefined;
+    c.job = job;
+    c.active = undefined;
+    c.issue = reason + (unknown ? ' 本批结果未知，未自动重发。' : '');
+    c.queue.paused = '全文阅读暂停中';
+    try {
+      this.journal?.jobs.pause(job, unknown);
+      this.save(c);
+    } catch {
+      job.unknown = true;
+      job.pending = false;
+      this.warning = '未能保存阅读进度，请检查可用空间。';
+    }
+    this.events.emit('paused', c.id);
+    if (unknown) { this.events.emit('fileFail', c.id); }
+    this.pump();
+    this.releaseIfIdle();
+  }
+
+  pauseReading(id: string): void {
+    const c = this.state(id);
+    const task = c.active;
+    if (task?.job) {
+      task.job.pause = true;
+      if (!task.job.pending) {
+        this.holdReading(task, '全文阅读已暂停。', false);
+      } else {
+        this.events.emit('progress', id);
+      }
+    } else if (c.job) {
+      c.job.ready = false;
+      this.events.emit('paused', id);
+    }
+  }
+
+  async resumeReading(id: string, retry: boolean = false): Promise<boolean> {
+    const c = this.state(id);
+    const job = c.job;
+    if (!job || c.active || job.ready || (job.unknown && !retry) || !this.background.foreground || !this.background.available() ||
+      (!this.alias && !this.sessionKey) || job.item.space !== this.space || endpoint(job.item.config) !== endpoint(this.config) ||
+      job.item.config.model !== this.config.model) { return false; }
+    job.item.connection = this.alias;
+    job.unknown = false;
+    job.ready = true;
+    c.issue = '';
+    this.events.emit('progress', id);
+    await this.pump();
+    return true;
+  }
+
+  stopReading(id: string): void {
+    const c = this.state(id);
+    if (c.active?.job) { this.stop(id); return; }
+    if (!c.job) { return; }
+    try {
+      this.journal?.jobs.discard(c.job);
+      c.job = undefined;
+      c.queue.paused = c.queue.items.length ? '已手动暂停队列' : '';
+      c.issue = '全文阅读已停止。';
+      this.save(c);
+      this.events.emit('stop', id);
+    } catch {
+      this.warning = '未能更新阅读记录。';
     }
   }
 
@@ -569,7 +837,7 @@ export class TaskManager {
       this.events.emit('progress', item.thread);
     };
     this.stage(task, 'think');
-    runner.start(item.config, key, task.input(), task.request.selected.context, !!task.request.evidence, item.web, task.tools);
+    runner.start(item.config, key, task.input(), task.request.selected.context, !!task.request.evidence, item.web, task.tools, task.files);
   }
 
   private answer(task: ChatTask, result: string, success: boolean): Turn {
@@ -588,6 +856,15 @@ export class TaskManager {
       answer.recalled = recall.cards.map((card: RecallCard): string => card.id);
       answer.noteIds = recall.selected.refs.map((ref: MemoryRef): string => ref.id + ':' + ref.version);
     }
+    if (task.files || task.job) { answer.fileContext = true; }
+    if (task.job && success) {
+      answer.fileCitations = readingEvidence(task.job.plan).result(result);
+      answer.mode = 'private';
+    }
+    if (task.files) {
+      answer.fileCitations = task.files.evidence.result(result);
+      answer.mode = 'private';
+    }
     if (runner?.usedWeb()) {
       answer.search = runner.searchInfo(result, !success);
       if (answer.search?.interrupted) {
@@ -598,7 +875,7 @@ export class TaskManager {
   }
 
   private learn(task: ChatTask, c: ConversationState): void {
-    if (task.revoked || !task.item.memory || !this.memory.enabled() || c.id === TEMPORARY_ID) {
+    if (task.job || task.files || task.revoked || !task.item.memory || !this.memory.enabled() || c.id === TEMPORARY_ID) {
       return;
     }
     const badge = new ReplyMemory();
@@ -675,6 +952,11 @@ export class TaskManager {
       return;
     }
     const c = this.state(task.item.thread);
+    if (task.job && task.began && (!task.stopping || ['connection', 'expired', 'timeout'].includes(task.stopping)) &&
+      (issue || refused || !text.trim() || task.stopping)) {
+      this.holdReading(task, issue || '阅读未完成，请确认后继续。', task.job.pending);
+      return;
+    }
     clearTimeout(task.deadline);
     task.waiting = undefined;
     const cut = task.stopping === 'cut';
@@ -730,9 +1012,11 @@ export class TaskManager {
     if (task.runner?.incompatible) {
       this.events.emit('incompatible', c.id);
     }
+    const handledFiles = !!task.files || !!task.job || !!task.item.files?.length;
     c.active = undefined;
     task.tools = undefined;
     task.runner = undefined;
+    task.files = undefined;
     if (success && saved && !this.background.foreground && link && answer) {
       this.notify(link, answer.content, c);
     }
@@ -740,6 +1024,9 @@ export class TaskManager {
       this.events.emit('network', c.id);
     }
     this.events.emit(saved ? status : 'failed', c.id);
+    if (handledFiles && !task.stopping) {
+      this.events.emit(success && saved ? 'fileDone' : 'fileFail', c.id);
+    }
     if (!cut) {
       this.pump();
     }
@@ -766,7 +1053,12 @@ export class TaskManager {
     const task = this.states.get(id)?.active;
     if (task) {
       task.stopping = reason;
-      if (task.runner) {
+      if (task.job?.request) {
+        const request = task.job.request;
+        task.job.request = undefined;
+        request.stop();
+        this.finish(task, task.partial, '全文阅读已停止。', false);
+      } else if (task.runner) {
         task.runner.stop();
       } else {
         this.finish(task, task.partial, '已停止生成。', false);
@@ -780,12 +1072,28 @@ export class TaskManager {
     if (task) {
       clearTimeout(task.deadline);
       task.waiting = undefined;
+      task.job?.request?.stop();
       task.runner?.stop();
       task.tools = undefined;
     }
   }
 
+  private forgetUnused(thread: string, refs: FileRef[]): void {
+    for (const ref of refs) {
+      if (!this.reader?.hasPassword(ref.id)) { continue; }
+      try { this.files?.meta(thread, ref.id); } catch { this.reader.forget(ref.id); }
+    }
+  }
+
   forget(id: string): void {
+    if (this.files && this.reader && !this.disposed) {
+      try {
+        this.files.owned(id).forEach((file: string) => this.reader?.forget(file));
+      } catch {
+        this.reader.lock();
+      }
+    }
+    if (id === TEMPORARY_ID) { this.files?.clearTemporary(); }
     const c = this.states.get(id);
     if (c) {
       this.detach(c);
@@ -825,6 +1133,7 @@ export class TaskManager {
     this.frozen = true;
     this.states.forEach((c: ConversationState) => {
       this.stop(c.id, 'connection');
+      if (c.job) { c.job.ready = false; }
       c.confirmations = [];
       if (c.queue.items.length) {
         c.queue.paused = '连接已更改，确认后继续';
@@ -846,7 +1155,10 @@ export class TaskManager {
     try {
       if (c.id !== TEMPORARY_ID) {
         this.journal?.remove(item);
+      } else {
+        this.files?.withdraw(id, message);
       }
+      this.forgetUnused(id, item.files ?? []);
       c.queue.remove(message);
       if (!c.queue.items.length) {
         c.queue.paused = '';
@@ -862,7 +1174,7 @@ export class TaskManager {
   async edit(id: string, message: string, text: string): Promise<boolean> {
     const c = this.state(id);
     const q = c.queue.items.find((v: QueueMessage): boolean => v.id === message);
-    if (!q || !text.trim() || !this.background.foreground || !this.background.available()) {
+    if (!q || q.reading || (!text.trim() && !q.files?.length) || !this.background.foreground || !this.background.available()) {
       return false;
     }
     try {
@@ -906,7 +1218,7 @@ export class TaskManager {
   async continueQueue(id: string): Promise<boolean> {
     const c = this.state(id);
     if (!this.background.foreground || !this.background.available() || (!this.alias && !this.sessionKey) ||
-      c.unknown >= 0 || c.active || !c.queue.items.length || c.queue.items.some((q: QueueMessage): boolean =>
+      c.unknown >= 0 || c.active || c.job || !c.queue.items.length || c.queue.items.some((q: QueueMessage): boolean =>
         q.space !== this.space || endpoint(q.config) !== endpoint(this.config))) {
       return false;
     }
@@ -987,7 +1299,10 @@ export class TaskManager {
       if (task?.waiting) {
         const resume = task.waiting;
         task.waiting = undefined;
-        if (Date.now() - task.started >= 180000) {
+        if (task.job) {
+          this.armReading(task);
+          resume();
+        } else if (Date.now() - task.started >= 180000) {
           this.stop(c.id, 'timeout');
         } else {
           resume();
@@ -1012,6 +1327,8 @@ export class TaskManager {
     this.background.destroy();
     this.states.forEach((c: ConversationState) => this.detach(c));
     this.states.clear();
+    this.reader?.lock();
+    this.files?.clearTemporary();
     this.db?.close();
     this.db = undefined;
   }

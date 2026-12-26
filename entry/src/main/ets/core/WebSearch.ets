@@ -1,3 +1,4 @@
+import type { FileCitation } from './files/FileTypes';
 // Parse only structured provider evidence. Never derive a "searched" badge from answer prose.
 export class SearchTool {
   type: string = 'web_search';
@@ -429,4 +430,37 @@ export function searchSpans(text: string, info: SearchInfo): SearchSpan[] {
     parts.push(new SearchSpan(text.slice(cursor)));
   }
   return parts;
+}
+
+// Merge validated file markers and native web annotations in original UTF-16 offset order.
+// Sources -2 and below index the current turn's file citations. -1 remains ordinary text.
+export function displaySpans(text: string, info: SearchInfo | undefined, files: FileCitation[]): SearchSpan[] {
+  if (!files.length) { return info ? searchSpans(text, info) : [new SearchSpan(text)]; }
+  const spans: SearchSpan[] = [];
+  let cursor = 0;
+  const range = (end: number): void => {
+    const part = text.slice(cursor, end);
+    if (!part) { return; }
+    if (!info) { spans.push(new SearchSpan(part)); return; }
+    const cut = new SearchInfo();
+    cut.sources = info.sources;
+    info.citations.forEach((c: Citation) => {
+      if (c.start >= cursor && c.end <= end) {
+        const ref = new Citation();
+        ref.start = c.start - cursor;
+        ref.end = c.end - cursor;
+        ref.source = c.source;
+        cut.citations.push(ref);
+      }
+    });
+    searchSpans(part, cut).forEach((span: SearchSpan) => { spans.push(span); });
+  };
+  files.forEach((f: FileCitation, i: number) => {
+    if (f.start < cursor || f.end > text.length || !/^\[F[1-9]\d{0,5}\]$/.test(text.slice(f.start, f.end))) { return; }
+    range(f.start);
+    spans.push(new SearchSpan(' 〔' + f.label + '〕 ', -2 - i));
+    cursor = f.end;
+  });
+  range(text.length);
+  return spans;
 }

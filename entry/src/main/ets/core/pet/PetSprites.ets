@@ -380,6 +380,61 @@ export function drawPet(action: string, tick: number, busy: boolean = false, mai
   return f;
 }
 
+// Paper props share the same anchor as both claws. The renderer turns this whole grid against a rail.
+export function drawCrabFile(action: string, tick: number, busy: boolean): PetFrame {
+  const n = Math.abs(tick) % 10;
+  const rise = [0,0,1,1,2,2,1,1,0,0][n];
+  const f = new PetFrame();
+  const y = 6 - (n > 2 && n < 7 ? 1 : 0);
+  limb(f, 8, 17, false, 1);
+  limb(f, 15, 17, true, 1);
+  f.stamp(4, y, SHELL);
+  eyes(f, action, n, y, n === 8, action === 'fileDone');
+  claw(f, 'read', false, y + 1, n);
+  claw(f, 'read', true, y + 1, n);
+  const bottom = 15 - rise;
+  if (action === 'photo') {
+    f.stamp(6, bottom, ['dddddddddddd','dwggggggggwd','dwgggggyggwd','dwgttgggggwd','dwmmmmgttgwd',
+      'dwttttttttwd','dwwwwwwwhwwd','dddddddddddd']);
+    f.star(14 - rise, 17 - rise, 8);
+  } else if (action === 'folder') {
+    f.stamp(7, 14 - rise, ['dddddddddd','dwwwwwwwwd','dwsswsswwd','dwwwwwwwwd','dwwwwwwwwd']);
+    f.stamp(5, 16, ['dddddd........','dyyyyddddddddd','dybbbbbbbbbbyd','dyyyyywyyyyaad','dyyyyyyyyyaaad','dayyyyyyyaaard','.dddddddddddd.']);
+  } else if (action === 'code') {
+    f.stamp(5, bottom, ['dddddddddddddd','dxggxxxxxxlxxd','dxxggxxxllxxxd','dxggxxxxxxxxxd',
+      'dxxppppxgggxxd','dxxxxxxxxxxxxd','dccccccccccccd','dddddddddddddd']);
+    f.rect(8 + n, bottom + 5, 1, 1, 8);
+  } else {
+    if (action === 'files') {
+      f.stamp(4, 14 - rise, ['dddddddd','dggggggd','dwwwwwwd','dwwwwwwd','dwwwwwwd','dddddddd']);
+      f.stamp(12, 12 + rise, ['dddddddd','dppppppd','dwwwwwwd','dwwwwwwd','dwwwwwwd','dddddddd']);
+    }
+    f.stamp(7, bottom, ['dddddddddd','dwhhhwwwwd','dwwwwwwwwd','dwsssssswd','dwwwwwwwwd','dwsssswwwd','dwwwwwwwwd','dddddddddd']);
+    if (action === 'scan') {
+      f.rect(6, bottom + 1 + (n < 5 ? n : 9 - n), 12, 2, 13);
+      f.rect(6, bottom + 1 + (n < 5 ? n : 9 - n), 12, 1, 14);
+    } else if (action === 'document') {
+      f.rect(9, bottom + 4, 3 + rise * 2, 1, 15);
+      f.stamp(14, bottom + 5, ['..v','.vl','vll']);
+    } else if (action === 'fileDone') {
+      f.stamp(11, bottom + 1, ['.ttttt.','tttttwt','ttttwtt','twtwttt','ttwtttt','.ttttt.']);
+      f.star(19, 8 - rise);
+    } else if (action === 'fileFail') {
+      f.stamp(11, bottom + 1, ['.hhhh.','hhwwhh','hhwwhh','hhhhhh','hhwwhh','.hhhh.']);
+      f.stamp(2, 3 + rise, SWEAT);
+    }
+  }
+  for (let i = 0; i < 2; i++) {
+    const x = i ? 17 : 4;
+    f.rect(x, bottom + 2, 3, 3, 1);
+    f.rect(x, bottom + 2, 2, 2, 4);
+    f.rect(i ? 15 : 6, 22, 3, 2, 1);
+    f.rect(i ? 15 : 6, 22, 2, 1, 3);
+  }
+  if (busy) { f.stamp(1, 1, SWEAT); }
+  return f;
+}
+
 // Short legs share the weight in pairs. Claws stay on the lip through the flip.
 export function drawCrabTop(pose: string, tick: number, expression: string = 'idle'): PetFrame {
   const f = new PetFrame();

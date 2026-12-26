@@ -1,4 +1,4 @@
-"""Draw the 3.2 pose catalogue and interaction previews from actual ArkTS pixel data."""
+"""Draw the 3.3 pose catalogue and interaction previews from actual ArkTS pixel data."""
 import json
 import subprocess
 import base64
@@ -42,7 +42,7 @@ def detail():
         c=Image.new('RGB',(912,582),PAPER)
         d=ImageDraw.Draw(c)
         d.text((30,26),'墨仔的边框动作',font=font(29),fill=INK)
-        d.text((881,45),'墨聊   /   3.2',font=font(18),fill=MUTED,anchor='rm')
+        d.text((881,45),'墨聊   /   3.3',font=font(18),fill=MUTED,anchor='rm')
         for j,label in enumerate(['站立','左边框','右边框','上边框']):
             x=30+j*216
             d.text((x+101,95),label,fill=MUTED,font=font(18),anchor='mm')
@@ -66,7 +66,7 @@ def gallery(s):
     c=Image.new('RGB',(cols*130+48,128+((len(arr)+cols-1)//cols)*150),PAPER)
     d=ImageDraw.Draw(c)
     d.text((32,28),'奶芋墨鱼' if s=='squid' else '像素螃蟹',font=font(31),fill=INK)
-    d.text((c.width-32,52),f'墨聊 3.2    /    {len(arr)} 个动作',font=font(19),fill=MUTED,anchor='rm')
+    d.text((c.width-32,52),f'墨聊 3.3    /    {len(arr)} 个动作',font=font(19),fill=MUTED,anchor='rm')
     d.line((32,92,c.width-32,92),fill='#E4DAEE',width=2)
     for idx,f in enumerate(arr):
         x,y=24+idx%cols*130,109+idx//cols*150
@@ -85,10 +85,12 @@ def demo():
         c=Image.new('RGB',(368,574),'#FFFEFD')
         d=ImageDraw.Draw(c)
         d.text((17,29),'墨仔   /   互动演示',font=font(16),anchor='lm',fill=INK)
-        d.text((350,29),'墨聊   3.2',font=font(13),anchor='rm',fill=MUTED)
+        d.text((350,29),'墨聊   3.3',font=font(13),anchor='rm',fill=MUTED)
         d.line((0,59,368,59),fill='#DDD5EE',width=2)
         d.rounded_rectangle((14,502,354,558),radius=28,fill='#F1EEEE')
-        d.text((32,530),'给墨聊发消息',font=font(16),anchor='lm',fill='#89838C')
+        d.line((33,530,51,530),fill=INK,width=2)
+        d.line((42,521,42,539),fill=INK,width=2)
+        d.text((66,530),'给墨聊发消息',font=font(16),anchor='lm',fill='#89838C')
         d.ellipse((305,510,345,550),fill='#CAC7CF')
         d.line((325,540,325,520),fill='white',width=3)
         d.line((316,529,325,520,334,529),fill='white',width=3)
@@ -118,7 +120,37 @@ def theatre():
     gif(shots,DOC/'mozi-stories.gif',100)
 
 
+def files():
+    frames=[]
+    for k in range(12):
+        c=Image.new('RGB',(1128,1152),PAPER)
+        d=ImageDraw.Draw(c)
+        d.text((30,20),'墨仔的附件工作台',font=font(31),fill=INK)
+        d.text((1097,42),'墨聊  3.3',font=font(18),fill=MUTED,anchor='rm')
+        for i, title in enumerate(('奶芋墨鱼','像素螃蟹')):
+            d.text((384+480*i,89),title,font=font(18),fill=INK,anchor='mm')
+        for i in range(8):
+            x=144+120*i
+            d.text((x+58,123),['站立','左边框','右边框','上边框'][i%4],font=font(14),fill=MUTED,anchor='mm')
+        for j,row in enumerate(DATA['files']):
+            y=151+j*122
+            d.text((82,y+56),row['name'],font=font(17),fill=INK,anchor='mm')
+            for i,fr in enumerate(row['frames'][k]):
+                x=144+120*i
+                d.rounded_rectangle((x,y,x+115,y+115),radius=10,fill=LILAC if i<4 else ROSE)
+                size=112 if i<4 else 96
+                px,py=x+(116-size)//2,y+(116-size)//2
+                edge=[(px,py+size,px+size,py+size),(px-1,py,px-1,py+size),
+                      (px+size,py,px+size,py+size),(px,py-1,px+size,py-1)][i%4]
+                d.line(edge,fill='#B18CD9' if i<4 else '#E19380',width=2)
+                paste(c,fr,px,py,size)
+        frames.append(c)
+    frames[3].save(DOC/'mozi-files.png',optimize=True)
+    gif(frames,DOC/'mozi-files.gif',110)
+
+
 if __name__=='__main__':
+    files()
     detail()
     gallery('squid')
     gallery('crab')

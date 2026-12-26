@@ -1,3 +1,4 @@
+import type { FileRef, FileCitation } from './files/FileTypes';
 import { ToolCallReader, AgentPacket } from './agent/ToolCallReader';
 import { MemoryFunction, ChatFunction, memoryFunction, ProposalPacket, ProposalReader } from './MemoryProposals';
 import { SearchTool, SearchInfo, SearchPacket, SearchReader, SearchSpan, searchSpans } from './WebSearch';
@@ -19,6 +20,9 @@ export class Settings {
 }
 
 export class Turn {
+  files?: FileRef[];
+  fileContext?: boolean;
+  fileCitations?: FileCitation[];
   at?: number;
   mode?: string;
   recalled?: string[];
@@ -120,15 +124,18 @@ export function conversationInput(turns: Turn[], context: string, standalone: bo
     const answer = turns[i];
     const question = turns[i - 1];
     if (answer.role === 'assistant' && answer.successful === true && question.role === 'user') {
-      const text = answer.search ? searchSpans(answer.content, answer.search)
+      const raw = answer.search ? searchSpans(answer.content, answer.search)
         .map((span: SearchSpan): string => span.source < 0 ? span.text : '').join('')
         .replace(/https?:\/\/[^\s)）】]+/gi, '[网页]') : answer.content;
-      const cost = tokenEstimate(question.content) + tokenEstimate(text || '[网页来源]') + 12;
+      // Evidence IDs start at F1 for each request. A previous answer's numbers cannot be reused.
+      const text = answer.fileContext ? raw.replace(/\[F\d+\]/g, '') : raw;
+      const prior = question.content || (question.files?.length ? '请分析这轮附件。' : '');
+      const cost = tokenEstimate(prior) + tokenEstimate(text || '[网页来源]') + 12;
       if (cost > remaining) {
         break;
       }
       remaining -= cost;
-      input.unshift(new Turn('user', question.content), new Turn('assistant', text || '[网页来源]'));
+      input.unshift(new Turn('user', prior), new Turn('assistant', text || '[网页来源]'));
       i--;
     }
   }

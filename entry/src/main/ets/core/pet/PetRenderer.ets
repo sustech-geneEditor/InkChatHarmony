@@ -1,7 +1,7 @@
 import { SquidAtlas } from './SquidAtlas';
-import { drawPet, drawRail, drawCrabTop, crabCard, crabTools, crabLetter, PET_COLORS } from './PetSprites';
+import { drawPet, drawCrabFile, drawRail, drawCrabTop, crabCard, crabTools, crabLetter, PET_COLORS } from './PetSprites';
 import { petMood, moodPalette } from './PetBehavior';
-import { TOP_ACTIONS } from './PetTimeline';
+import { TOP_ACTIONS, FILE_ACTIONS } from './PetTimeline';
 import type { PetController } from './PetController';
 
 export class PetLook {
@@ -36,7 +36,7 @@ export function previewLook(species: string, action: string, frame: number, dock
   look.mood = petMood(action);
   look.mail = action === 'mail';
   if (TOP_ACTIONS.includes(action)) look.pose = action;
-  if (species === 'squid' && action === 'web') {
+  if ((species === 'squid' && action === 'web') || FILE_ACTIONS.includes(action)) {
     if (dock === 'left' || dock === 'right') look.pose = 'side';
     if (dock === 'top') look.pose = 'topHang';
     look.mirror = dock === 'right';
@@ -139,7 +139,12 @@ export class PetRenderer {
       return out;
     }
     const top = look.pose.startsWith('top');
-    if (look.pose) {
+    if (FILE_ACTIONS.includes(a) && look.pose !== 'topGrip' && look.pose !== 'topTurnIn') {
+      const work = drawCrabFile(a, look.frame, look.busy);
+      if (look.pose === 'side') { work.turn(1); }
+      else if (top) { work.turn(2); }
+      out.over(new Uint8Array(work.cells), look.mirror);
+    } else if (look.pose) {
       const face = ['sleep','night','lie','bubbles','low','blink','pet','shy','dance','heart'].includes(a) ? a : 'idle';
       const frame = top ? drawCrabTop(look.pose, look.stride, a) :
         drawRail(face, look.stride, look.walking, false, false);
@@ -161,12 +166,13 @@ export class PetRenderer {
       return out;
     }
     const a = look.action;
-    if (a === 'web' && look.pose !== 'topGrip' && look.pose !== 'topTurnIn') {
+    if ((a === 'web' || FILE_ACTIONS.includes(a)) && look.pose !== 'topGrip' && look.pose !== 'topTurnIn') {
       // One composed scene per viewing angle. Mirroring the whole scene keeps
       // the display facing the reader and the fingertips on the keyboard.
       const top = look.pose.startsWith('top');
       const flip = !top && look.mirror;
-      const scene = top ? 'laptopTop' : look.pose === 'side' ? 'wallLaptop' : 'web';
+      const scene = a === 'web' ? (top ? 'laptopTop' : look.pose === 'side' ? 'wallLaptop' : 'web') :
+        (top ? 'topFile_' : look.pose === 'side' ? 'wallFile_' : '') + a;
       out.over(atlas.frame(scene, look.frame), flip);
       if (look.busy) out.over(atlas.frame(look.pose === 'side' ? 'wallSweat' : 'webSweat', look.frame), flip);
       if (look.mail) out.withMail(atlas.frame(flip ? 'webMailMirror' : 'webMail', 0));

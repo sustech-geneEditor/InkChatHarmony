@@ -9,6 +9,8 @@ import { readMemory, ProfileStorage } from './MemoryStore';
 import { MemoryScope, Note, normalizedNote } from './MemoryPolicy';
 import { validConnectionId } from './CredentialStore';
 import { MemoryBook } from './MemoryBook';
+import { FILE_SCHEMA, FORGET_FILES } from './files/FileSchema';
+import { cloneRefs } from './files/FileTypes';
 import { TASK_SCHEMA } from './tasks/TaskSchema';
 import { restoreSearch } from './WebSearch';
 
@@ -50,8 +52,15 @@ export function memoryDay(time: number = Date.now()): string {
 function diskTurn(raw: Turn, old: boolean): Turn {
   const t = new Turn(raw.role, raw.content);
   t.at = old ? 0 : raw.at;
+  if (!old && raw.fileContext) { t.fileContext = true; }
   t.mode = old ? (raw.search ? 'search' : 'legacy') : raw.mode;
+  if (!old && raw.files?.length && raw.role === 'user') {
+    t.files = cloneRefs(raw.files);
+  }
   if (raw.role === 'assistant') {
+    if (!old && raw.fileCitations?.length) {
+      t.fileCitations = raw.fileCitations;
+    }
     t.successful = raw.successful === true;
     if (raw.search) {
       t.search = restoreSearch(raw.search, t.content);
@@ -113,6 +122,18 @@ export class MemoryDatabase implements ProfileStorage {
       this.migration.executeSync(sql, args);
     } else {
       this.db.executeSync(sql, args);
+    }
+  }
+
+  blob(sql: string, args: relationalStore.ValueType[]): Uint8Array {
+    const result = this.db.querySqlSync(sql, args);
+    try {
+      if (!result.goToNextRow() || result.isColumnNull(0)) {
+        throw new Error('附件数据缺失。');
+      }
+      return result.getBlob(0);
+    } finally {
+      result.close();
     }
   }
 
@@ -277,6 +298,21 @@ export class MemoryDatabase implements ProfileStorage {
     if (this.value('taskSchema') !== '1') {
       throw new Error('Unsupported task format');
     }
+    this.step = 39;
+    if (!this.value('fileSchema')) {
+      this.write(() => {
+        FILE_SCHEMA.forEach((sql: string) => this.run(sql));
+        this.put('fileSchema', '1');
+      });
+    }
+    if (this.value('fileSchema') !== '1') {
+      throw new Error('Unsupported file format');
+    }
+    // A process may have exited between chunk writes and publishing the draft reference.
+    this.write(() => {
+      this.run('DELETE FROM attachment_chunks WHERE NOT EXISTS (SELECT 1 FROM attachments a WHERE a.id=attachment_chunks.id)');
+      this.run('DELETE FROM attachment_pages WHERE NOT EXISTS (SELECT 1 FROM attachments a WHERE a.id=attachment_pages.id)');
+    });
     // A committed marker is authoritative even if cleanup was interrupted. Never import twice.
     this.step = 35;
     if (this.value('cleanup') === 'needed' && this.value('schema') === '2') {
@@ -506,6 +542,7 @@ export class MemoryDatabase implements ProfileStorage {
       this.run('DELETE FROM evidence WHERE mid IN (SELECT mid FROM episodes WHERE thread=?)', [id]);
       this.run('DELETE FROM memory_jobs WHERE thread=?', [id]);
       this.run('DELETE FROM episodes WHERE thread=?', [id]);
+      FORGET_FILES.forEach((sql: string) => this.run(sql, [this.space, id]));
       this.run('DELETE FROM message_queue WHERE space=? AND thread=?', [this.space, id]);
       this.run('DELETE FROM chat_tasks WHERE space=? AND thread=?', [this.space, id]);
       this.run('DELETE FROM task_notifications WHERE space=? AND thread=?', [this.space, id]);

@@ -17,10 +17,10 @@ export function petMood(action: string): number {
   if (['shy','double','boop'].includes(action)) return 2;
   if (['annoyed','angry','warn','pout','splat','inkStory'].includes(action)) return 3;
   if (['busy','busyStory','watch','pace','flee','brake','topSlip'].includes(action)) return 4;
-  if (['think','web','read','history','note','abacus','keyboard','mathStory','wait'].includes(action)) return 5;
-  if (['celebrate','saved','stamp','mail','sun'].includes(action)) return 6;
+  if (['think','web','read','history','note','abacus','keyboard','mathStory','wait','photo','scan','document','folder','code','files'].includes(action)) return 5;
+  if (['celebrate','saved','stamp','mail','sun','fileDone'].includes(action)) return 6;
   if (['shrug','dizzy','fallStory'].includes(action)) return 7;
-  if (['flip','error'].includes(action)) return 8;
+  if (['flip','error','fileFail'].includes(action)) return 8;
   if (['night','sleep','bubbles','snore','cover','pillow','dream','topSleep','crabStory','nod'].includes(action)) return 9;
   if (['held','swing','wake','startle','topStartle','fall'].includes(action)) return 10;
   if (action === 'low') return 11;

@@ -19,9 +19,9 @@ const pixelKey=img=>Buffer.from(img.cells).toString('base64');
 const atlas=new SquidAtlas(bytes);
 
 test('squid atlas includes every visible label and matches the timeline, no fallback frames',()=>{
-  assert.equal(galleryIds('squid').length,120);
-  assert.equal(new Set(galleryNames('squid')).size,120);
-  assert.equal(new Set(galleryIds('squid')).size,120);
+  assert.equal(galleryIds('squid').length,128);
+  assert.equal(new Set(galleryNames('squid')).size,128);
+  assert.equal(new Set(galleryIds('squid')).size,128);
   assert(galleryNames('squid').every(s=>s.trim().length>0));
   for(const id of galleryIds('squid')){
     assert(atlas.has(id),id);
@@ -35,7 +35,7 @@ test('all clips and prop layers unpack within the declared palette and grid',()=
     assert(cells.every(i=>i<atlas.colors.length));
   }
 });
-test('120 squid actions contain real motion, not duplicate clips, recolors or copies mirrored horizontally',()=>{
+test('128 squid actions contain real motion, not duplicate clips, recolors or copies mirrored horizontally',()=>{
   const seen=new Set();
   for(const id of galleryIds('squid')){
     const keys=new Set(), mirrors=new Set();
@@ -53,8 +53,8 @@ test('120 squid actions contain real motion, not duplicate clips, recolors or co
 });
 test('original sixty crab ids remain intact, twelve grip motions appended',()=>{
   assert.deepEqual(galleryIds('crab').slice(0,60),app.PET_ACTIONS);
-  assert.deepEqual(galleryIds('crab').slice(60),TOP_ACTIONS);
-  assert.equal(new Set(galleryNames('crab')).size,72);
+  assert.deepEqual(galleryIds('crab').slice(60,72),TOP_ACTIONS);
+  assert.equal(new Set(galleryNames('crab')).size,80);
   for(const id of TOP_ACTIONS){
     const set=new Set();
     for(let i=0;i<10;i++)set.add(pixelKey(paint('crab',id,i)));
@@ -476,8 +476,48 @@ for(const dock of ['floor','left','right','top','placed']){
     assert.equal(JSON.stringify(panel.prefs),previous);
     panel.choose('crab');
     assert(!panel.webActive());assert.equal(panel.preview,0);
-    assert.equal(panel.count(),72);assert.equal(panel.prefs.dock,dock);
-    panel.choose('squid');assert.equal(panel.count(),120);
+    assert.equal(panel.count(),80);assert.equal(panel.prefs.dock,dock);
+    panel.choose('squid');assert.equal(panel.count(),128);
     assert.equal(JSON.stringify(panel.prefs),previous);
   });
+}
+
+for(const species of ['squid','crab']) {
+  for(const dock of ['floor','left','right','top']) {
+    test(species+' '+dock+' file scenes preserve motion, body pose and the letter mask',()=>{
+      for(const id of app.FILE_ACTIONS) {
+        const frames=new Set();
+        for(let i=0;i<motionLength(species,id);i++) {
+          const l=previewLook(species,id,i,dock), img=renderer.render(l);
+          frames.add(pixelKey(img));assert(img.cells.some(Boolean));assert(!img.letter);
+          l.mail=true;l.busy=true;const marked=renderer.render(l);
+          assert(marked.letter.some(Boolean));const k=marked.size;
+          for(let n=0;n<k*k;n++) {
+            assert.equal(marked.letterAt(n%k+.5,Math.floor(n/k)+.5,k),!!marked.letter[n]);
+            if(marked.letter[n])assert.equal(marked.cells[n],marked.letter[n]);
+            if(species==='squid'&&img.colors[img.cells[n]]==='#211a40')assert.equal(img.cells[n],marked.cells[n],id+' eyeball');
+          }
+          if(species==='squid'&&dock==='top') assert(img.cells.slice(0,14).some(Boolean)&&img.cells.slice(15,30).some(Boolean),id);
+          if(species==='squid'&&(dock==='left'||dock==='right')) {
+            const edge=Array.from({length:56},(_,x)=>img.cells[deskPixel(dock,x,55)]);
+            assert(edge.some(Boolean),id+' must touch rail');
+          }
+        }
+        assert(frames.size>1,id+' must move');
+      }
+    });
+    test(species+' '+dock+' live file work stays in place and matches the gallery',()=>{
+      for (const id of app.FILE_ACTIONS) {
+        const p=pet({species,dock,position:.45,vertical:.45});
+        p.tick(2800);const at=[p.body.x,p.body.y];const result=id==='fileDone'||id==='fileFail';
+        p.signal(result?id:'stage',true,result?'':id,result?0:1,0,3000);
+        for(let i=0;i<10;i++) {
+          const t=3000+i*90;p.tick(t);
+          const l=liveLook(p,t);assert.equal(l.action,id);
+          assert.deepEqual(renderer.render(l).cells,renderer.render(previewLook(species,id,l.frame,dock)).cells);
+          if(dock!=='floor') {assert(!p.railMoving);assert.deepEqual([p.body.x,p.body.y],at);}
+        }
+      }
+    });
+  }
 }

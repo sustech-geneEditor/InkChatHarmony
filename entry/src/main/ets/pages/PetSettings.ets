@@ -1,6 +1,6 @@
 import { PetPreferences } from '../core/pet/PetPreferences';
 import { NotificationOptions } from '../core/tasks/NotificationManager';
-import { galleryIds, galleryNames, STORIES } from '../core/pet/PetTimeline';
+import { galleryIds, galleryNames, STORIES, FILE_ACTIONS } from '../core/pet/PetTimeline';
 import { PetPreview } from './PetLayer';
 
 const WEB_DOCKS: string[] = ['floor', 'left', 'right', 'top'];
@@ -33,6 +33,17 @@ export struct PetSettings {
 
   private webActive(): boolean {
     return this.prefs.species === 'squid' && galleryIds('squid')[this.preview] === 'web';
+  }
+
+  private fileActive(): boolean {
+    return FILE_ACTIONS.includes(galleryIds(this.prefs.species)[this.preview]);
+  }
+
+  private previewFiles(): void {
+    const ids = galleryIds(this.prefs.species);
+    const index = FILE_ACTIONS.indexOf(ids[this.preview]);
+    if (index < 0) { this.webIndex = Math.max(0, WEB_DOCKS.indexOf(this.prefs.dock)); }
+    this.preview = ids.indexOf(FILE_ACTIONS[(index + 1) % FILE_ACTIONS.length]);
   }
 
   private previewWeb(): void {
@@ -123,13 +134,16 @@ export struct PetSettings {
             }.width('100%')
             Text((this.prefs.name || '墨仔') + '  ·  ' + (galleryNames(this.prefs.species)[this.preview] ?? '')).fontSize(17).fontColor($r('app.color.ink'))
             Text('动作预览  ' + (this.preview + 1) + ' / ' + this.count() +
-              (this.webActive() ? '  ·  ' + WEB_DOCK_LABELS[this.webIndex] : ''))
+              (this.webActive() || this.fileActive() ? '  ·  ' + WEB_DOCK_LABELS[this.webIndex] : ''))
               .fontSize(12).fontColor($r('app.color.secondary'))
             Slider({ value: this.preview, min: 0, max: this.count() - 1, step: 1 })
               .selectedColor(this.prefs.species === 'squid' ? '#9D78E1' : '#EE603C')
               .blockColor(this.prefs.species === 'squid' ? '#9D78E1' : '#EE603C')
               .onChange((value: number) => { this.preview = Math.round(value); })
             Row({ space: 10 }) {
+              Button('附件动作').fontSize(13).height(34).padding(0).layoutWeight(1)
+                .fontColor($r('app.color.source')).backgroundColor($r('app.color.launch_background'))
+                .onClick(() => this.previewFiles())
               Button('倒挂爬行').fontSize(13).height(34).padding(0).layoutWeight(1)
                 .fontColor($r('app.color.ink')).backgroundColor($r('app.color.launch_background'))
                 .onClick(() => { this.preview = galleryIds(this.prefs.species).indexOf('topCrawl'); })
@@ -145,6 +159,11 @@ export struct PetSettings {
                   })
               }
             }.width('100%')
+            if (this.fileActive()) {
+              Button('换个位置 · ' + WEB_DOCK_LABELS[this.webIndex]).fontSize(13).height(36)
+                .fontColor($r('app.color.source')).backgroundColor(Color.Transparent)
+                .onClick(() => { this.webIndex = (this.webIndex + 1) % WEB_DOCKS.length; })
+            }
           }.width('100%').padding(16).borderRadius(22).backgroundColor($r('app.color.surface'))
           this.SwitchRow('显示桌宠', this.prefs.enabled, (v: boolean) => { this.prefs.enabled = v; })
           if (this.prefs.enabled) {

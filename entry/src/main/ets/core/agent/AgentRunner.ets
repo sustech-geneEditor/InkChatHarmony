@@ -1,3 +1,7 @@
+import { FileSession } from '../files/FileSession';
+import { FILE_GUIDE } from '../files/FileTools';
+import { FileMessage, pictureMessage, chatFiles } from '../files/FileWire';
+import { fileIssue } from '../files/FileTypes';
 import { redactReply } from '../tasks/TaskTypes';
 import { Settings, Turn, conversationInput, usesHighReasoning } from '../Chat';
 import { Transport } from '../Transport';
@@ -19,7 +23,7 @@ interface AgentPayload {
   stream: boolean;
   store: boolean;
   instructions: string;
-  input: (Turn | AgentItem)[];
+  input: (Turn | AgentItem | FileMessage)[];
   tools?: ToolDefinition[];
   tool_choice?: string;
   parallel_tool_calls?: boolean;
@@ -39,7 +43,7 @@ export class AgentRunner {
   private evidence: SearchEvidence = new SearchEvidence();
   private cache: Map<string, string> = new Map<string, string>();
   private callIds: Set<string> = new Set<string>();
-  private input: (Turn | AgentItem)[] = [];
+  private input: (Turn | AgentItem | FileMessage)[] = [];
   private queries: string[] = [];
   private active?: Transport;
   private executing?: AgentTool;
@@ -54,6 +58,7 @@ export class AgentRunner {
   private cancelled: string = '';
   private steps: number = 0;
   private memory?: MemorySession;
+  private files?: FileSession;
   private webEnabled: boolean = false;
   private webSteps: number = 0;
   pauseMemory: boolean = false;
@@ -74,7 +79,8 @@ export class AgentRunner {
     this.registry.register(new WebSearchTool());
   }
 
-  start(config: Settings, key: string, turns: Turn[], context: string, propose: boolean, allowWeb: boolean, memory?: MemorySession): void {
+  start(config: Settings, key: string, turns: Turn[], context: string, propose: boolean, allowWeb: boolean, memory?: MemorySession,
+    files?: FileSession): void {
     this.config = config;
     this.key = key;
     this.started = Date.now();
@@ -82,24 +88,51 @@ export class AgentRunner {
     try {
       this.webEnabled = allowWeb && config.autoWeb !== false;
       this.memory = memory;
-      if (!config.responses || (!this.webEnabled && !memory)) {
+      this.files = files;
+      if (files && this.protects(files.packet.text)) {
+        this.abort('附件片段中含有当前凭据，已阻止发送。');
+        return;
+      }
+      if (!config.responses || (!this.webEnabled && !memory && !files)) {
         const task = new Transport((s: string) => this.fragment(s), (s: string, e: string, refused: boolean) => {
           this.quotes = task.quotes;
           this.incompatible = task.incompatible;
-          this.finish(s, e, refused);
+          this.finish(s, this.fileResponse(task, e, false), refused);
         });
         this.active = task;
-        task.start(config, key, turns, context, propose);
+        if (files) {
+          task.startPayload(config, key, chatFiles(config, conversationInput(turns, context, false), files.packet));
+        } else {
+          task.start(config, key, turns, context, propose);
+        }
         return;
       }
       const date = new Date();
       this.guidance = '用户本地日期为' + date.getFullYear() + '年' + (date.getMonth() + 1) + '月' + date.getDate() + '日。' +
-        (this.webEnabled ? GUIDANCE : '本轮禁止联网。') + (memory ? MEMORY_GUIDE : '');
-      this.input = conversationInput(turns, context, false, memory ? 3000 : 0);
+        (this.webEnabled ? GUIDANCE : '本轮禁止联网。') + (memory ? MEMORY_GUIDE : '') + (files ? FILE_GUIDE : '');
+      const turnsForModel = conversationInput(turns, context, false, memory ? 3000 : 0);
+      this.input = turnsForModel.slice();
+      if (files) {
+        this.input[this.input.length - 1] = pictureMessage(files.packet, turnsForModel[turnsForModel.length - 1].content, true);
+      }
       this.request();
     } catch {
       this.abort('无法启动模型请求，请检查设置。');
     }
+  }
+
+  private fileResponse(task: Transport, error: string, offered: boolean): string {
+    if (!this.files) { return error; }
+    const status = task.searchCode();
+    this.files.capabilities.observe(this.config, this.files.hasImages, offered, status);
+    if (error && (status === 400 || status === 415 || status === 422)) {
+      if (this.files.hasImages) {
+        return '服务拒绝了含图片的请求，可能不支持此格式。可选择仅识别文字或更换模型，未自动重发。';
+      }
+      if (offered) { return '服务拒绝了含文件工具的请求。下次可使用本地摘录，未自动重发。'; }
+    }
+    if (status === 413) { return '服务拒绝了过大的附件请求。请减少图片或关闭高清模式。'; }
+    return error;
   }
 
   protects(value: string): boolean {
@@ -133,7 +166,8 @@ export class AgentRunner {
       return;
     }
     const web = this.webEnabled && this.webSteps < 2 && !this.pauseWeb;
-    const tools = (web ? this.registry.definitions() : []).concat(this.memory?.definitions() ?? []);
+    const fileTools = this.files?.definitions() ?? [];
+    const tools = (web ? this.registry.definitions() : []).concat(this.memory?.definitions() ?? []).concat(fileTools);
     const offer = this.steps < MAX_STEPS && tools.length > 0;
     const body: AgentPayload = {
       model: this.config.model, stream: this.config.stream, store: false, input: this.input,
@@ -157,7 +191,8 @@ export class AgentRunner {
         return;
       }
       this.active = undefined;
-      if (offer && (task.searchCode() === 400 || task.searchCode() === 422)) {
+      error = this.fileResponse(task, error, offer && fileTools.length > 0);
+      if (!this.files && offer && (task.searchCode() === 400 || task.searchCode() === 422)) {
         this.pauseWeb = web;
         this.pauseMemory = tools.some((tool: ToolDefinition): boolean => tool.name !== 'search_web');
       }
@@ -173,7 +208,7 @@ export class AgentRunner {
         return;
       }
       if (!tools.some((def: ToolDefinition): boolean => def.name === call.name) &&
-        (this.memory || !web || call.name === 'search_web' || /_memory$|^search_history$/.test(call.name ?? ''))) {
+        (this.files || this.memory || !web || call.name === 'search_web' || /_memory$|^search_history$/.test(call.name ?? ''))) {
         this.finish('', '本轮没有授权该工具或已达到调用上限。', false);
         return;
       }
@@ -188,6 +223,27 @@ export class AgentRunner {
   }
 
   private async invoke(call: AgentItem): Promise<void> {
+    const name = call.name ?? '';
+    if (this.files && this.files.definitions().some((d: ToolDefinition): boolean => d.name === name)) {
+      this.memoryStatus('');
+      try {
+        const packet = await this.files.execute(name, call.arguments ?? '');
+        if (this.closed) { return; }
+        if (this.protects(packet.text)) {
+          this.abort('附件片段中含有当前凭据，已阻止发送。');
+          return;
+        }
+        const output: AgentItem = { type: 'function_call_output', call_id: call.call_id, output: packet.text };
+        this.input.push(output);
+        if (packet.images.length) {
+          this.input.push(pictureMessage(packet, '', true));
+        }
+        this.next('model', () => this.request());
+      } catch (error) {
+        this.abort(fileIssue(error as Error));
+      }
+      return;
+    }
     if (this.memory && call.name !== 'search_web') {
       const writing = call.name === 'save_memory' || call.name === 'update_memory';
       this.memoryStatus(writing ? '正在整理记忆…' : (call.name === 'search_history' ? '正在查找历史…' : '正在查找记忆…'));
@@ -202,7 +258,7 @@ export class AgentRunner {
     const tool = this.registry.get(call.name ?? '');
     const args = publicQuery(call.arguments ?? '', this.key);
     let output = '{"status":"blocked","summary":"检索词含私密信息、格式不合法或工具不可用。请勿重试相同参数。"}';
-    if (tool && args) {
+    if (tool && args && (!this.files || this.files.publicTopic(args.query))) {
       const normalized = args.query.toLowerCase().replace(/\s+/g, '');
       const cached = this.cache.get(normalized);
       if (cached) {
@@ -283,6 +339,7 @@ export class AgentRunner {
     this.key = '';
     this.authorize = undefined;
     this.memory = undefined;
+    this.files = undefined;
     this.input = [];
     this.cache.clear();
     this.queries = [];

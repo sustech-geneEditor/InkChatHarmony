@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1120" height="340" viewBox="0 0 1120 340" role="img" aria-labelledby="title desc">
   <title id="title">墨聊 InkChat</title>
-  <desc id="desc">HarmonyOS 原生模型客户端。右侧为联网搜索界面示意。</desc>
+  <desc id="desc">HarmonyOS 原生模型客户端。右侧为附件问答界面示意。</desc>
   <defs>
     <linearGradient id="bg" x1="0" x2="1" y1="0" y2="0.5">
       <stop stop-color="#102C26"/><stop offset="1" stop-color="#205B4B"/>
@@ -22,18 +22,18 @@
       <text x="102" y="59" font-size="57" font-weight="700" fill="#FFFFFF">墨聊</text>
       <text x="244" y="57" font-family="Arial,sans-serif" font-weight="600" font-size="45" fill="#BDECD7">InkChat</text>
       <text y="143" font-size="29" fill="#FFFFFF">HarmonyOS 原生 AI 聊天客户端</text>
-      <text y="198" font-size="21" fill="#C2E8D9">本机密钥保护　·　可控记忆　·　网页引用</text>
+      <text y="198" font-size="21" fill="#C2E8D9">图片与文档　·　可控记忆　·　网页引用</text>
     </g>
     <g transform="translate(646 33)">
       <rect width="415" height="274" rx="24" fill="#FCFFFD"/>
-      <text x="25" y="34" font-size="15" fill="#557367">联网搜索示意</text>
+      <text x="25" y="34" font-size="15" fill="#557367">3.3　附件问答示意</text>
       <rect x="148" y="49" width="242" height="44" rx="18" fill="#EDF3F0"/>
-      <text x="165" y="77" font-size="17" fill="#1B2D26">查一下鸿蒙开发文档的更新</text>
+      <text x="165" y="77" font-size="17" fill="#1B2D26">第二页的图表说明了什么？</text>
       <circle cx="33" cy="119" r="6" fill="#207358"/>
-      <text x="49" y="125" font-size="16" fill="#207358">已联网搜索 · 2 个引用来源</text>
-      <text x="26" y="160" font-size="18" fill="#172A23">可以先看版本说明 <tspan fill="#086A4A">[1]</tspan> 和开发指南 <tspan fill="#086A4A">[2]</tspan>。</text>
+      <text x="49" y="125" font-size="16" fill="#207358">实验报告.pdf · 第 2 页</text>
+      <text x="26" y="160" font-size="18" fill="#172A23">温度在前 10 分钟上升，之后趋稳。<tspan fill="#086A4A">[F1]</tspan></text>
       <path d="M26 184h363" stroke="#DDEAE3"/>
-      <text x="26" y="232" font-size="16" fill="#557367">按需联网 · 仅用公开检索词查资料</text>
+      <text x="26" y="232" font-size="16" fill="#557367">＋　添加照片、PDF、文本或代码</text>
     </g>
   </g>
 </svg>

@@ -6,7 +6,8 @@ import { join } from 'node:path';
 import { stripTypeScriptTypes } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
-import { randomUUID } from 'node:crypto';
+import { mediaKit } from './media-stubs.mjs';
+import { randomUUID, createHash } from 'node:crypto';
 
 const root = fileURLToPath(new URL('../entry/src/main/ets/', import.meta.url));
 const read = (name) => readFileSync(join(root, name + '.ets'), 'utf8');
@@ -14,7 +15,7 @@ export const base = 'https://example.test/v1';
 export const other = 'https://different.test/v1';
 export const fixture = 'unit-fixture-not-a-credential';
 const core = name => read('core/' + name).replace(/^import [^;]+;\s*/gm, '');
-const convert = source => stripTypeScriptTypes(source.replace(/^export /gm, ''), { mode:'strip' });
+const convert = source => stripTypeScriptTypes(source.replace(/^@Concurrent$/gm, '').replace(/^export /gm, ''), { mode:'strip' });
 export function runtime(ui = false, v2 = false) {
   const folder = mkdtempSync(join(tmpdir(), 'ink-memory-'));
   const path = join(folder, 'memory-v1.json');
@@ -122,7 +123,7 @@ export function runtime(ui = false, v2 = false) {
           const values = s.all(...args);
           let i=-1;
           return { columnCount: values[0]?.length ?? 0, goToNextRow:()=>++i < values.length,
-            isColumnNull:j=>values[i][j]===null, getString:j=>String(values[i][j]), close(){} };
+            isColumnNull:j=>values[i][j]===null, getString:j=>String(values[i][j]), getBlob:j=>new Uint8Array(values[i][j]), close(){} };
         },
         beginTransaction(){db.exec('BEGIN')}, commit(){guard('commit');db.exec('COMMIT')},
         rollBack(){db.exec('ROLLBACK')}, async close() {}
@@ -134,6 +135,7 @@ export function runtime(ui = false, v2 = false) {
   state.cancelled = [];
   state.permission = true;
   const kit = {
+    ...mediaKit(state,fs),
     commonEventManager:{Support:{COMMON_EVENT_SCREEN_OFF:'off',COMMON_EVENT_SCREEN_LOCKED:'locked'},
       async createSubscriber(){return {}},subscribe(_,cb){state.onScreen=cb},unsubscribe(){state.onScreen=null}},
     power:{isActive:()=>state.bg.active},
@@ -163,7 +165,12 @@ export function runtime(ui = false, v2 = false) {
       if(!state.embed) fault(801);
       return {async loadModel(){},async releaseModel(){},getEmbedding:state.embed};
     }},
-    fs, canIUse:()=>asset.available!==false, deviceInfo: { sdkApiVersion: 26 },
+    fs, taskpool:{execute:async(fn,...args)=>{
+      state.media.pool.push(fn.name);
+      if (state.media.poolError) throw new Error('worker not available');
+      if (state.media.poolEmpty) return {};
+      return fn(...args);
+    }}, canIUse:()=>asset.available!==false, deviceInfo: { sdkApiVersion: 26 },
     http: {
       RequestMethod: { POST:'POST' },
       createHttp() {
@@ -185,15 +192,20 @@ export function runtime(ui = false, v2 = false) {
         };
       }
     },
-    asset, util: { generateRandomUUID: randomUUID.bind(null,{}), TextEncoder:{create:()=>({encodeInto:s=>new TextEncoder().encode(s)})}, TextDecoder: { create() {
-      const decoder = new TextDecoder();
+    cryptoFramework:{ createMd(name) {
+      const h = createHash(name);
+      return { updateSync({data}){h.update(data)}, digestSync(){return {data:h.digest()}} };
+    } },
+    asset, util: { Base64Helper:class {async encodeToString(data){return this.encodeToStringSync(data)} encodeToStringSync(data){return Buffer.from(data).toString('base64')}},generateRandomUUID: randomUUID.bind(null,{}), TextEncoder:{create:()=>({encodeInto:s=>new TextEncoder().encode(s)})}, TextDecoder: { create(encoding,options) {
+      const decoder = new TextDecoder(encoding,options);
       return { decodeToString(bytes, options) { return decoder.decode(bytes, options); } };
     } } },
-    getContext: () => ({filesDir:folder, openLink: async url=>state.visits.push(url)}), Scroller: class { scrollEdge() {state.bottoms=(state.bottoms??0)+1} scrollToIndex(n) { state.pos=n; } getItemRect(){return state.rect??{y:0,height:0}} isAtEnd(){return !!state.atEnd} },
+    getContext: () => ({filesDir:folder, cacheDir:folder, openLink: async url=>state.visits.push(url)}), Scroller: class { scrollEdge() {state.bottoms=(state.bottoms??0)+1} scrollToIndex(n) { state.pos=n; } getItemRect(){return state.rect??{y:0,height:0}} isAtEnd(){return !!state.atEnd} },
     Edge: {Bottom:0}, AlertDialog: {show(cfg) { state.dialogs.push(cfg); } },
     promptAction: { showToast() {} }
   };
   const names = ['MemoryProposals','WebSearch','Chat','CredentialStore','Snapshot','Archive','Transport','MemoryPolicy','MemoryStore',
+    'files/FileSchema','files/FileTypes','files/FileText','files/AttachmentStore','files/MediaCodec','files/FilePicker','files/Workers','files/DocumentReader','files/FileTools','files/FileWire','files/FileEvidence','files/FileSession','files/ReadingPlan','files/ReadingJob','files/Viewer',
     'tasks/TaskSchema','MemoryDatabase','MemoryLearner','MemoryBook','tools/MemorySession','LocalVectors','MemoryRetriever','MemorySummarizer','MemoryEngine','Formula',
     'agent/AgentTypes','agent/ToolRegistry','agent/ToolCallReader','agent/ToolPolicy','agent/SearchEvidence',
     'tools/WebSearchTool','tasks/TaskTypes','agent/AgentRunner','tasks/TaskJournal','tasks/BackgroundManager',
@@ -208,17 +220,23 @@ export function runtime(ui = false, v2 = false) {
   const petPanel = ui ? read('pages/PetSettings').split('  @Builder')[0].replace(/^import [^;]+;\s*/gm,'')
     .replace(/@Component\s*export struct PetSettings \{/, 'class PetSettings {')
     .replace(/@(State|Prop) /g,'') + '\n}' : '';
+  const filePreview = ui ? 'class FilePreview {' + read('pages/AttachmentViews').split('export struct FilePreview {')[1].split('  @Builder')[0]
+    .replace(/@(State|Prop) /g,'') + '\n}' : '';
   const api = 'Settings,Thread,Turn,Transport,bodyFor,ReplyReader,normalizeBase,Archive,saveArchive,loadArchive,' +
     'MemoryStore,Note,MemoryScope,ChangeSet,Suggestion,automaticNotes,explicitNotes,localAction,selectMemory,' +
     'noteError,characterCount,normalizedNote,MemoryRef,matchesNote,SearchInfo,SearchReader,publicHost,searchSpans,' +
     'restoreSearch,searchLabel,CredentialStore,validConnectionId,endpoint,MemoryDatabase,MemoryLearner,MemoryBook,Topic,MemorySession,skipMemory,skipSave,' +
     'LocalVectors,MemoryEngine,MemorySummarizer,MemoryRetriever,RecallPlan,tokenEstimate,recallSafe,memoryDay,' +
-    'PetImage,PetRenderer,PetLook,SquidAtlas,liveLook,previewLook,drawCrabTop,PetRail,onRail,snapRail,PetBehavior,MOODS,petMood,moodPalette,TOP_ACTIONS,STORIES,PetTimeline,galleryIds,galleryNames,motionFrame,motionLength,' +
+    'FILE_ACTIONS,PetImage,PetRenderer,PetLook,SquidAtlas,liveLook,previewLook,drawCrabTop,PetRail,onRail,snapRail,PetBehavior,MOODS,petMood,moodPalette,TOP_ACTIONS,STORIES,PetTimeline,galleryIds,galleryNames,motionFrame,motionLength,' +
     'PetPhysics,PetController,PetRect,PetPreferences,cleanPreferences,loadPet,savePet,PET_ACTIONS,PET_NAMES,drawPet,drawRail,PET_COLORS,' +
+    'pickFiles,fromSelection,cameraPhoto,pastedPhoto,scratchPdf,clearScratch,processPdf,processPicture,packImage,previewPage,previewCount,previewNumber,previewOffset,jumpTarget,FileView,PreviewLine,displaySpans,taskLabel,ReadingPlan,ReadingJob,ReadingBatch,DocumentJobs,planReading,readBatch,readingBody,readingEstimate,readingProgress,readingEvidence,fullReading,' +
+    'FileSession,FileScope,sentScope,refersToFiles,FileCapabilities,FileEvidence,FileMessage,fileDefinitions,parseFileCall,fileCallFits,publicFileTopic,FILE_GUIDE,REGIONS,pictureMessage,chatFiles,regionLabel,' +
+    'AttachmentStore,DocumentReader,FileRef,FileMeta,FileResult,FilePage,FileCard,FilePacket,FilePoint,FileCitation,FileWorkers,TextData,PictureData,PdfData,' +
+    'fileTitle,fileSize,fileKind,fileName,fileLimit,checkFiles,validateFile,fileLabel,cloneRefs,messageTitle,sameRefs,decodeFile,textPages,lineText,fileSecret,fileKeywords,matchScore,explicitPage,wantsPageImage,pictureSlices,rotatedPhoto,FILE_AUTO_PROMPT,FILE_BLOCK,' +
     'QueueMessage,ChatTask,TaskManager,TaskJournal,ConversationState,MessageQueue,TEMPORARY_ID,bindTasks,ReplyLink,TaskEvents,' +
     'BackgroundManager,NotificationManager,NotificationOptions,quietAt,redactReply,canStoreText,interruptionText,' +
-    'formulaScript,hasFormula,formulaPieces,publicQuery,webPermission,AgentRunner,ToolCallReader,SearchEvidence' + (ui ? ',Index,MemoryPanel,PetSettings':'');
-  const init = new Function(...Object.keys(kit), convert(source + '\n' + page + '\n' + panel + '\n' + petPanel) + '\nreturn {' + api + '};');
+    'formulaScript,hasFormula,formulaPieces,publicQuery,webPermission,AgentRunner,ToolCallReader,SearchEvidence' + (ui ? ',Index,MemoryPanel,PetSettings,FilePreview':'');
+  const init = new Function(...Object.keys(kit), convert(source + '\n' + page + '\n' + panel + '\n' + petPanel + '\n' + filePreview) + '\nreturn {' + api + '};');
   const classes = init(...Object.values(kit));
   if (ui) {
     // Keep the 1.x JSON compatibility suite separate from the real async 2.x startup path.

@@ -26,12 +26,18 @@ const EXTRA_NAMES: string[] = [
 export const STORIES: string[] = ['letterStory','mathStory','bookStory','inkStory','busyStory','fallStory','crabStory'];
 const STORY_NAMES: string[] = ['爱心印章','聪明过头','偷懒被发现','喷墨翻车','多任务崩溃','我才没有摔倒','梦见小螃蟹'];
 const STORY_LENGTHS: number[] = [100, 72, 64, 54, 72, 48, 80];
-const SQUID_IDS = PET_ACTIONS.concat(TOP_ACTIONS, SQUID_EXTRAS, STORIES);
+export const FILE_ACTIONS: string[] = [
+  'photo','scan','document','folder','code','files','fileDone','fileFail'
+];
+const FILE_NAMES: string[] = [
+  '捧起照片','扫描文字','逐页精读','翻找文件夹','读代码','整理多份资料','读完打勾','发现缺页'
+];
+const SQUID_IDS = PET_ACTIONS.concat(TOP_ACTIONS, SQUID_EXTRAS, FILE_ACTIONS, STORIES);
 const SQUID_NAMES = PET_NAMES.map((title: string, index: number): string =>
   PET_ACTIONS[index] === 'web' ? '查电脑' : index === 5 ? '挥触手' : index === 14 ? '触手打架' : index === 7 ? '小步走' : title)
-  .concat(TOP_NAMES, EXTRA_NAMES, STORY_NAMES);
-const CRAB_IDS = PET_ACTIONS.concat(TOP_ACTIONS);
-const CRAB_NAMES = PET_NAMES.concat(TOP_NAMES);
+  .concat(TOP_NAMES, EXTRA_NAMES, FILE_NAMES, STORY_NAMES);
+const CRAB_IDS = PET_ACTIONS.concat(TOP_ACTIONS, FILE_ACTIONS);
+const CRAB_NAMES = PET_NAMES.concat(TOP_NAMES, FILE_NAMES);
 
 export function galleryIds(species: string): string[] {
   return species === 'squid' ? SQUID_IDS : CRAB_IDS;
