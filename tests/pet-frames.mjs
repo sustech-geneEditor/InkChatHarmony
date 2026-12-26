@@ -8,6 +8,7 @@ const frames = pet.PET_ACTIONS.map((a,i)=>({
 const demo=[];
 const crab=new pet.PetController(()=>.35);
 const prefs=new pet.PetPreferences();
+prefs.species='crab';
 const start=Date.UTC(2026,11,1,12);
 crab.configure(prefs,start,true);
 crab.layout(368,494,[],[]);

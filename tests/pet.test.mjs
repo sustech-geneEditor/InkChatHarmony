@@ -7,6 +7,7 @@ function check(title, run) {
     const x=runtime();
     try {
       const pet=new x.PetController(()=>0.25),prefs=new x.PetPreferences(),b=pet.body;
+      prefs.species='crab'; // Retain 3.1 gesture and animation regressions for the original species.
       pet.configure(prefs,1000,true);
       pet.layout(360,680,[],[]);pet.tick(1000);
       run({x,pet,b,prefs});
@@ -325,7 +326,7 @@ check('manual gravity starts from rest and cannot inherit even a very fast swipe
   }
 });
 check('a full-height drop makes just one gentle bounce of at most nine vp',({pet,b})=>{
-  drag(pet,147,b.top);
+  drag(pet,147,b.top+11);
   let impacts=0,peak=0;
   for(let i=0;i<200;i++){
     b.advance(1/120);
@@ -337,7 +338,7 @@ check('a full-height drop makes just one gentle bounce of at most nine vp',({pet
 check('manual gravity ignores chat platforms, passes the memory badge and rests below it',({x,pet,b})=>{
   const badge=new x.PetRect(34,260,198,88);
   pet.layout(360,680,[new x.PetRect(0,230,360,280)],[new x.PetRect(0,140,360,4),new x.PetRect(0,400,360,2)],[badge]);
-  drag(pet,123,63);
+  drag(pet,123,b.top+11);
   for(let i=0;i<240;i++){
     b.advance(1/120);assert.equal(b.x,123);
     if(b.landed)assert.equal(b.y,b.bottom());

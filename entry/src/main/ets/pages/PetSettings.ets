@@ -1,7 +1,10 @@
 import { PetPreferences } from '../core/pet/PetPreferences';
 import { NotificationOptions } from '../core/tasks/NotificationManager';
-import { PET_ACTIONS, PET_NAMES } from '../core/pet/PetSprites';
+import { galleryIds, galleryNames, STORIES } from '../core/pet/PetTimeline';
 import { PetPreview } from './PetLayer';
+
+const WEB_DOCKS: string[] = ['floor', 'left', 'right', 'top'];
+const WEB_DOCK_LABELS: string[] = ['站立', '左边框', '右边框', '上边框'];
 
 @Component
 export struct PetSettings {
@@ -11,11 +14,51 @@ export struct PetSettings {
   @Prop allowed: boolean = false;
   @Prop warning: string = '';
   @State private preview: number = 0;
+  @State private webIndex: number = 0;
   @State private reset: boolean = false;
   onClose: () => void = () => {};
   onSave: (prefs: PetPreferences, alerts: NotificationOptions, reset: boolean) => void = () => {};
   onSystem: () => void = () => {};
   onPermission: () => void = () => {};
+
+  private choose(species: string): void {
+    if (this.prefs.species === species) return;
+    this.preview = 0;
+    this.prefs.species = species;
+  }
+
+  private count(): number {
+    return galleryIds(this.prefs.species).length;
+  }
+
+  private webActive(): boolean {
+    return this.prefs.species === 'squid' && galleryIds('squid')[this.preview] === 'web';
+  }
+
+  private previewWeb(): void {
+    this.webIndex = this.webActive() ? (this.webIndex + 1) % WEB_DOCKS.length :
+      Math.max(0, WEB_DOCKS.indexOf(this.prefs.dock));
+    this.preview = galleryIds('squid').indexOf('web');
+  }
+
+  @Builder
+  SpeciesCard(species: string, label: string, color: string) {
+    Column({ space: 3 }) {
+      Column() {
+        if (this.visible) {
+          PetPreview({ species: species, action: species === 'squid' ? 'hello' : 'wave', petSize: 64 })
+        }
+      }.height(68).justifyContent(FlexAlign.Center)
+      Text((this.prefs.species === species ? '✓  ' : '') + label)
+        .fontColor($r('app.color.ink')).fontSize(15)
+        .fontWeight(this.prefs.species === species ? FontWeight.Medium : FontWeight.Regular)
+    }.layoutWeight(1).height(118).justifyContent(FlexAlign.Center)
+      .backgroundColor($r('app.color.surface')).borderRadius(18)
+      .border({ width: 2, color: this.prefs.species === species ? color : Color.Transparent })
+      .accessibilityGroup(true)
+      .accessibilityText(label + (this.prefs.species === species ? '，已选中' : '，点击选择'))
+      .onClick(() => this.choose(species))
+  }
 
   @Builder
   SwitchRow(label: string, value: boolean, update: (value: boolean) => void) {
@@ -58,25 +101,50 @@ export struct PetSettings {
       }
       Scroll() {
         Column({ space: 9 }) {
+          this.GroupTitle('选择桌宠')
+          Row({ space: 12 }) {
+            this.SpeciesCard('squid', '奶芋墨鱼', '#A184E8')
+            this.SpeciesCard('crab', '像素螃蟹', '#EE603C')
+          }.width('100%')
           Column({ space: 8 }) {
             Row() {
               Button('‹').padding(0).width(44).height(44).fontSize(28).accessibilityText('上一个动作')
                 .backgroundColor($r('app.color.launch_background')).fontColor($r('app.color.ink'))
-                .onClick(() => { this.preview = (this.preview + PET_ACTIONS.length - 1) % PET_ACTIONS.length; })
+                .onClick(() => { this.preview = (this.preview + this.count() - 1) % this.count(); })
               Column() {
                 if (this.visible) {
-                  PetPreview({ action: PET_ACTIONS[this.preview], petSize: this.prefs.size })
+                  PetPreview({ species: this.prefs.species, action: galleryIds(this.prefs.species)[this.preview] ?? 'idle',
+                    petSize: this.prefs.size, dock: WEB_DOCKS[this.webIndex] })
                 }
               }.height(102).layoutWeight(1).justifyContent(FlexAlign.Center)
               Button('›').padding(0).width(44).height(44).fontSize(28).accessibilityText('下一个动作')
                 .backgroundColor($r('app.color.launch_background')).fontColor($r('app.color.ink'))
-                .onClick(() => { this.preview = (this.preview + 1) % PET_ACTIONS.length; })
+                .onClick(() => { this.preview = (this.preview + 1) % this.count(); })
             }.width('100%')
-            Text((this.prefs.name || '墨仔') + '  ·  ' + PET_NAMES[this.preview]).fontSize(17).fontColor($r('app.color.ink'))
-            Text('动作预览  ' + (this.preview + 1) + ' / ' + PET_ACTIONS.length)
+            Text((this.prefs.name || '墨仔') + '  ·  ' + (galleryNames(this.prefs.species)[this.preview] ?? '')).fontSize(17).fontColor($r('app.color.ink'))
+            Text('动作预览  ' + (this.preview + 1) + ' / ' + this.count() +
+              (this.webActive() ? '  ·  ' + WEB_DOCK_LABELS[this.webIndex] : ''))
               .fontSize(12).fontColor($r('app.color.secondary'))
-            Slider({ value: this.preview, min: 0, max: PET_ACTIONS.length - 1, step: 1 })
-              .selectedColor('#EE603C').blockColor('#EE603C').onChange((value: number) => { this.preview = Math.round(value); })
+            Slider({ value: this.preview, min: 0, max: this.count() - 1, step: 1 })
+              .selectedColor(this.prefs.species === 'squid' ? '#9D78E1' : '#EE603C')
+              .blockColor(this.prefs.species === 'squid' ? '#9D78E1' : '#EE603C')
+              .onChange((value: number) => { this.preview = Math.round(value); })
+            Row({ space: 10 }) {
+              Button('倒挂爬行').fontSize(13).height(34).padding(0).layoutWeight(1)
+                .fontColor($r('app.color.ink')).backgroundColor($r('app.color.launch_background'))
+                .onClick(() => { this.preview = galleryIds(this.prefs.species).indexOf('topCrawl'); })
+              if (this.prefs.species === 'squid') {
+                Button(this.webActive() ? '换个位置' : '查电脑').fontSize(13).height(34).padding(0).layoutWeight(1)
+                  .fontColor($r('app.color.ink')).backgroundColor($r('app.color.launch_background'))
+                  .onClick(() => this.previewWeb())
+                Button('小剧场  ›').fontSize(13).height(34).padding(0).layoutWeight(1)
+                  .fontColor($r('app.color.ink')).backgroundColor($r('app.color.launch_background'))
+                  .onClick(() => {
+                    const first = this.count() - STORIES.length;
+                    this.preview = this.preview < first ? first : first + (this.preview - first + 1) % STORIES.length;
+                  })
+              }
+            }.width('100%')
           }.width('100%').padding(16).borderRadius(22).backgroundColor($r('app.color.surface'))
           this.SwitchRow('显示桌宠', this.prefs.enabled, (v: boolean) => { this.prefs.enabled = v; })
           if (this.prefs.enabled) {
@@ -98,7 +166,7 @@ export struct PetSettings {
               }, (name: string): string => name)
             }.width('100%')
             this.SwitchRow('自由活动', this.prefs.roam, (v: boolean) => { this.prefs.roam = v; })
-            this.SwitchRow('贴边后沿边框上下走', this.prefs.rail, (v: boolean) => { this.prefs.rail = v; })
+            this.SwitchRow('沿边框爬行', this.prefs.rail, (v: boolean) => { this.prefs.rail = v; })
             this.SwitchRow('松手后自然下落', this.prefs.gravity, (v: boolean) => { this.prefs.gravity = v; })
             this.SwitchRow('自主跳跃与回弹', this.prefs.physics, (v: boolean) => { this.prefs.physics = v; })
             this.SwitchRow('AI 工作联动', this.prefs.work, (v: boolean) => { this.prefs.work = v; })
@@ -114,8 +182,8 @@ export struct PetSettings {
               .backgroundColor($r('app.color.surface')).fontColor($r('app.color.ink'))
               .onClick(() => { this.reset = true; this.prefs.position = 0.12; this.prefs.vertical = 1; this.prefs.dock = 'floor'; })
             Text((this.prefs.gravity ? '松手后直直落到输入框上，轻弹一下。' : '拖到空白处松手就停。') +
-              (this.prefs.rail && this.prefs.roam ? '拖到左右边框会沿边爬，' : '拖到左右边框会抓稳，') +
-              '拖回中间就松开。轻划摸头，点信封看回复。')
+              (this.prefs.rail && this.prefs.roam ? '拖到左右两边会上下爬，拖到标题栏下沿会倒挂横爬。' : '拖到左右边框或标题栏下沿会抓稳。') +
+              '只沿当前边框活动，拖回中间就松开。轻划摸头，点信封看回复。')
               .width('100%').fontSize(13).lineHeight(20).fontColor($r('app.color.secondary'))
           }
           this.SwitchRow('按键与桌宠触感', this.prefs.haptics, (v: boolean) => { this.prefs.haptics = v; })

@@ -197,7 +197,7 @@ export function runtime(ui = false, v2 = false) {
     'tasks/TaskSchema','MemoryDatabase','MemoryLearner','MemoryBook','tools/MemorySession','LocalVectors','MemoryRetriever','MemorySummarizer','MemoryEngine','Formula',
     'agent/AgentTypes','agent/ToolRegistry','agent/ToolCallReader','agent/ToolPolicy','agent/SearchEvidence',
     'tools/WebSearchTool','tasks/TaskTypes','agent/AgentRunner','tasks/TaskJournal','tasks/BackgroundManager',
-    'tasks/NotificationManager','pet/PetSprites','pet/PetPhysics','pet/PetPreferences','pet/PetController','tasks/TaskManager','tasks/TaskRow'];
+    'tasks/NotificationManager','pet/PetSprites','pet/PetPhysics','pet/PetPreferences','pet/PetRail','pet/PetBehavior','pet/PetTimeline','pet/PetController','pet/SquidAtlas','pet/PetRenderer','tasks/TaskManager','tasks/TaskRow'];
   const source = names.map(core).join('\n');
   const layout = read('pages/PetLayer').split('export class PetLayout')[1].split('// Paint')[0];
   const page = ui ? 'class PetLayout' + layout + read('pages/Index').split('  @Builder')[0].replace(/^import [^;]+;\s*/gm, '')
@@ -205,16 +205,20 @@ export function runtime(ui = false, v2 = false) {
   const panel = ui ? read('pages/MemoryPanel').split('  @Builder')[0].replace(/^import [^;]+;\s*/gm,'')
     .replace(/@Component\s*export struct MemoryPanel \{/, 'class MemoryPanel {')
     .replace(/@(State|Prop) /g,'') + '\n}' : '';
+  const petPanel = ui ? read('pages/PetSettings').split('  @Builder')[0].replace(/^import [^;]+;\s*/gm,'')
+    .replace(/@Component\s*export struct PetSettings \{/, 'class PetSettings {')
+    .replace(/@(State|Prop) /g,'') + '\n}' : '';
   const api = 'Settings,Thread,Turn,Transport,bodyFor,ReplyReader,normalizeBase,Archive,saveArchive,loadArchive,' +
     'MemoryStore,Note,MemoryScope,ChangeSet,Suggestion,automaticNotes,explicitNotes,localAction,selectMemory,' +
     'noteError,characterCount,normalizedNote,MemoryRef,matchesNote,SearchInfo,SearchReader,publicHost,searchSpans,' +
     'restoreSearch,searchLabel,CredentialStore,validConnectionId,endpoint,MemoryDatabase,MemoryLearner,MemoryBook,Topic,MemorySession,skipMemory,skipSave,' +
     'LocalVectors,MemoryEngine,MemorySummarizer,MemoryRetriever,RecallPlan,tokenEstimate,recallSafe,memoryDay,' +
+    'PetImage,PetRenderer,PetLook,SquidAtlas,liveLook,previewLook,drawCrabTop,PetRail,onRail,snapRail,PetBehavior,MOODS,petMood,moodPalette,TOP_ACTIONS,STORIES,PetTimeline,galleryIds,galleryNames,motionFrame,motionLength,' +
     'PetPhysics,PetController,PetRect,PetPreferences,cleanPreferences,loadPet,savePet,PET_ACTIONS,PET_NAMES,drawPet,drawRail,PET_COLORS,' +
     'QueueMessage,ChatTask,TaskManager,TaskJournal,ConversationState,MessageQueue,TEMPORARY_ID,bindTasks,ReplyLink,TaskEvents,' +
     'BackgroundManager,NotificationManager,NotificationOptions,quietAt,redactReply,canStoreText,interruptionText,' +
-    'formulaScript,hasFormula,formulaPieces,publicQuery,webPermission,AgentRunner,ToolCallReader,SearchEvidence' + (ui ? ',Index,MemoryPanel':'');
-  const init = new Function(...Object.keys(kit), convert(source + '\n' + page + '\n' + panel) + '\nreturn {' + api + '};');
+    'formulaScript,hasFormula,formulaPieces,publicQuery,webPermission,AgentRunner,ToolCallReader,SearchEvidence' + (ui ? ',Index,MemoryPanel,PetSettings':'');
+  const init = new Function(...Object.keys(kit), convert(source + '\n' + page + '\n' + panel + '\n' + petPanel) + '\nreturn {' + api + '};');
   const classes = init(...Object.values(kit));
   if (ui) {
     // Keep the 1.x JSON compatibility suite separate from the real async 2.x startup path.

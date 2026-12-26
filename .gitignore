@@ -12,6 +12,8 @@ local.properties
 *.tmp
 .DS_Store
 Thumbs.db
+__pycache__/
+*.pyc
 
 # Never publish local signing, identity material or test accounts
 .sign/

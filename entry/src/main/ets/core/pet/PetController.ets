@@ -1,10 +1,14 @@
 import { PetPhysics, PetRect, limitTo } from './PetPhysics';
 import { PetPreferences, cleanPreferences } from './PetPreferences';
 
+import { PetRail, onRail, snapRail } from './PetRail';
+import { PetBehavior, SQUID_CALM, SQUID_TOUCH, SQUID_TRAVEL } from './PetBehavior';
+import { PetTimeline, STORIES, motionFrame } from './PetTimeline';
+
 const CALM = ['blink','tilt','stare','wave','scratch','lie','bubbles','stretch','yawn','clash','curious','shy','dance','peek'];
 const MOBILE = ['walk','run','hop','spin','climb','sneak','hide','dance','walk','hop'];
 const SLEEP = ['sleep','night','bubbles'];
-const TRANSIT = ['walk','run','sneak','return','flee','pace','climb'];
+const TRANSIT = ['walk','run','sneak','return','flee','pace','climb'].concat(SQUID_TRAVEL);
 
 export class PetController {
   settings: PetPreferences = new PetPreferences();
@@ -62,17 +66,37 @@ export class PetController {
   private dragMoved: boolean = false;
   private poseBefore: number = 0;
   private wasSleeping: boolean = false;
-  private railWait: number = 0;
   private stillUntil: number = 0;
-  private railDirection: number = -1;
+  rail: PetRail = new PetRail();
+  behavior: PetBehavior = new PetBehavior();
+  timeline: PetTimeline = new PetTimeline();
   railMoving: boolean = false;
+  private pendingStory: string = '';
+  private storyUntil: number = 0;
+  private nextDream: number = 0;
+  private busySince: number = 0;
+  private attemptedBusy: boolean = false;
+  private dedicatedSpace: boolean = false;
+  private lastRailTrick: number = -120000;
 
   constructor(random: () => number = Math.random) {
     this.random = random;
   }
 
   configure(prefs: PetPreferences, now: number, reset: boolean = false): void {
+    const wasSpecies = this.settings.species;
+    const wasDock = this.settings.dock;
     this.settings = cleanPreferences(prefs);
+    if (wasSpecies !== this.settings.species || reset || !this.settings.enabled) {
+      this.timeline.cancel();
+      this.pendingStory = '';
+      this.automaticUntil = 0;
+      this.personalUntil = 0;
+      this.specialUntil = 0;
+      this.taps = 0;
+      this.returning = false;
+      this.behavior = new PetBehavior();
+    }
     this.body.avoid = this.settings.avoid;
     this.body.bounds(this.body.width, this.body.floor, this.settings.size);
     if (!reset && this.body.placed && !this.anchored() && this.settings.gravity) {
@@ -88,6 +112,12 @@ export class PetController {
       const old = this.settings.lastVisit;
       const hour = new Date(now).getHours();
       this.react(old && now - old >= 86400000 ? 'reunion' : hour >= 6 && hour < 10 ? 'morning' : 'hello', now, 1450);
+    }
+    if (this.anchored() && !this.body.held) {
+      this.restorePlace();
+      if (this.docked() && (reset || wasDock !== this.settings.dock)) {
+        this.rail.attach(this.body, this.settings.dock, now, false);
+      }
     }
     if (!this.settings.work) {
       this.specialUntil = 0;
@@ -107,7 +137,7 @@ export class PetController {
   }
 
   docked(): boolean {
-    return this.settings.dock === 'left' || this.settings.dock === 'right';
+    return onRail(this.settings.dock);
   }
 
   anchored(): boolean {
@@ -119,56 +149,36 @@ export class PetController {
     return b.top + this.settings.vertical * Math.max(0, b.bottom() - b.top);
   }
 
-  private sideX(): number {
-    return this.settings.dock === 'left' ? 0 : this.body.right();
-  }
-
-  private avoidBadge(y: number): number {
-    const b = this.body;
-    const x = this.sideX();
-    const target = limitTo(y, b.top, b.bottom());
-    const areas = b.protectedAreas;
-    if (!areas.some((r: PetRect): boolean => r.overlaps(x, target, b.size))) {
-      return target;
-    }
-    // Test all boundaries together. Adjacent badges may occupy the same gap.
-    const positions: number[] = [b.top, b.bottom()];
-    areas.forEach((r: PetRect) => { positions.push(r.y - b.size, r.y + r.height); });
-    let best = b.bottom();
-    let distance = Number.POSITIVE_INFINITY;
-    positions.forEach((p: number) => {
-      if (p >= b.top && p <= b.bottom() && Math.abs(target - p) < distance &&
-        !areas.some((r: PetRect): boolean => r.overlaps(x, p, b.size))) {
-        best = p;
-        distance = Math.abs(target - p);
-      }
-    });
-    return best;
-  }
-
   private restorePlace(): void {
-    if (!this.body.held && this.anchored()) {
-      const side = this.docked();
-      const y = side ? this.avoidBadge(this.vertical()) : this.vertical();
-      this.body.place(side ? this.sideX() : this.settings.position * this.body.right(), y, !side);
+    const b = this.body;
+    if (b.held || !this.anchored()) return;
+    if (this.docked()) {
+      this.rail.place(b, this.settings.dock, this.settings.dock === 'top' ?
+        this.settings.position * b.right() : this.vertical());
+    } else {
+      b.place(this.settings.position * b.right(), this.vertical());
     }
   }
 
   private savePlace(now: number): void {
     const b = this.body;
-    const snap = 10;
-    if (b.x <= snap || b.right() - b.x <= snap) {
-      this.settings.dock = b.x <= snap ? 'left' : 'right';
-      b.place(this.sideX(), this.avoidBadge(b.y), false);
+    const edge = snapRail(b, this.settings.dock);
+    this.railMoving = false;
+    this.rail.stop();
+    if (edge) {
+      const changed = this.settings.dock !== edge;
+      this.settings.dock = edge;
+      // The page moves the reserved lane on drop. Its previous badge coordinates are stale
+      // until onPosition synchronously supplies the new layout.
+      if (changed && this.dedicatedSpace) b.protectedAreas = [];
+      this.rail.attach(b, edge, now);
+      if (changed) this.onHaptic();
     } else {
       this.settings.dock = this.settings.gravity ? 'floor' : 'placed';
       b.release(this.settings.gravity);
       this.stillUntil = now + 2500;
     }
     this.recordPosition();
-    this.railMoving = false;
-    this.railWait = now + 1200;
-    this.railDirection = b.y < (b.top + b.bottom()) * 0.5 ? 1 : -1;
     this.onPosition(this.settings.position);
   }
 
@@ -182,28 +192,44 @@ export class PetController {
   private climb(dt: number, now: number): void {
     this.railMoving = false;
     if (!this.docked() || !this.settings.rail || !this.settings.roam || this.body.held || this.down ||
-      now < this.railWait || this.scrolling || now < this.personalUntil || this.low || this.resting()) {
+      this.scrolling || now < this.personalUntil || this.low || this.resting() ||
+      (this.settings.species === 'squid' && this.action === 'web') ||
+      ['topSlip','topLook','topStartle','topHeart'].includes(this.action)) {
+      this.rail.stop();
       return;
     }
-    const b = this.body;
     const speed = [18, 30, 44][this.settings.energy] * (this.reading ? 0.45 : 1);
-    // Start gently after gripping the side or turning around. Idle time is never travel time.
-    const movingTime = Math.max(0, (now - this.railWait) / 1000);
-    const ramp = Math.min(1, movingTime / 0.24);
-    const next = b.y + this.railDirection * Math.min(dt, movingTime) * speed * ramp;
-    if (b.bottom() <= b.top || dt <= 0) {
-      return;
+    if (this.rail.step(this.body, this.settings.dock, dt, now, speed)) {
+      this.recordPosition();
     }
-    if ((this.railDirection < 0 && next <= b.top) || (this.railDirection > 0 && next >= b.bottom()) ||
-      b.protectedAreas.some((r: PetRect): boolean => r.overlaps(this.sideX(), next, b.size))) {
-      this.railDirection *= -1;
-      this.railWait = now + 650;
-      return;
+    this.railMoving = this.rail.moving;
+  }
+
+  // The anchor, stride and expression run on separate clocks. A new task never resets the feet.
+  railPose(now: number): string {
+    if (this.body.held) {
+      return snapRail(this.body, this.settings.dock) === 'top' && this.dragMoved ? 'topGrip' : '';
     }
-    b.y = next;
-    b.x = this.sideX();
-    this.recordPosition();
-    this.railMoving = true;
+    if (!this.docked()) return '';
+    if (this.settings.dock !== 'top') return 'side';
+    const elapsed = now - this.rail.attachedAt;
+    if (this.rail.attachedAt >= 0 && elapsed < 400) return 'topTurnIn';
+    if (this.resting()) return 'topSleep';
+    if (this.action === 'heart' || this.action === 'pet') return 'topHeart';
+    if (this.action === 'wake' || this.action === 'startle') return 'topStartle';
+    if (this.action === 'blink') return 'topBlink';
+    if (this.action.startsWith('top')) return this.action;
+    if (now < this.rail.turnUntil) return 'topTurn';
+    return this.railMoving ? (this.settings.energy === 2 ? 'topRush' : 'topCrawl') : 'topHang';
+  }
+
+  railFrame(now: number): number {
+    const count = this.settings.species === 'squid' ? 12 : 10;
+    const pose = this.railPose(now);
+    if (pose === 'topTurnIn') return limitTo(Math.floor((now - this.rail.attachedAt) * count / 400), 0, count - 1);
+    if (pose === 'topTurn') return limitTo(Math.floor((650 + now - this.rail.turnUntil) * count / 650), 0, count - 1);
+    return this.railMoving && (pose === 'side' || pose === 'topCrawl' || pose === 'topRush') ?
+      Math.floor(this.rail.travel * count / (this.settings.size * 0.65)) % count : this.frame;
   }
 
   welcome(now: number): void {
@@ -213,12 +239,14 @@ export class PetController {
     this.react('hello', now, 1250);
   }
 
-  layout(width: number, floor: number, blocked: PetRect[], platforms: PetRect[], badges: PetRect[] = []): void {
+  layout(width: number, floor: number, blocked: PetRect[], platforms: PetRect[], badges: PetRect[] = [],
+    headerBottom: number = 60, dedicatedSpace: boolean = false): void {
+    this.dedicatedSpace = dedicatedSpace;
     this.body.protectedAreas = badges;
     this.body.blocked = blocked;
     this.body.platforms = platforms;
     const initial = !this.currentAt;
-    this.body.bounds(width, floor, this.settings.size);
+    this.body.bounds(width, floor, this.settings.size, headerBottom);
     if (this.anchored()) {
       this.restorePlace();
     } else if (initial) {
@@ -228,6 +256,10 @@ export class PetController {
 
   environment(hour: number, low: boolean, charging: boolean, now: number): void {
     this.hour = hour;
+    if (low) {
+      this.timeline.cancel();
+      this.pendingStory = '';
+    }
     const changed = (!this.low && low) || (!this.charging && charging);
     this.low = low;
     this.charging = charging;
@@ -257,21 +289,35 @@ export class PetController {
 
   // This public interface accepts no messages, tool arguments or model outputs.
   signal(kind: string, current: boolean, stage: string, count: number, unread: number, now: number): void {
+    const wasBusy = this.busy;
+    const wasStage = this.stage;
     this.mail = this.settings.envelope && unread > 0;
     this.busy = this.settings.work && count > 1;
     if (this.stage !== stage) {
       this.workAt = now;
     }
     this.stage = this.settings.work ? stage : '';
+    if (this.busy !== wasBusy) {
+      this.busySince = now;
+      this.attemptedBusy = false;
+    }
+    if (this.mail || wasStage !== this.stage || this.busy !== wasBusy ||
+      ['typing','begin','queued','done','learned','cut','stop','failed','network','timeout','expired','background'].includes(kind)) {
+      this.timeline.cancel();
+      this.pendingStory = '';
+    }
     if (!this.settings.enabled || !this.settings.work) {
       return;
     }
-    if (kind === 'typing' && current) {
+    const squid = this.settings.species === 'squid';
+    if (kind === 'queued' && current && squid) {
+      if (this.special !== 'switch' || now >= this.specialUntil) this.react('queued', now, 850);
+    } else if (kind === 'typing' && current) {
       this.lastTouch = now;
       this.react('observe', now, 550);
     } else if (kind === 'begin' && current) {
       this.lastTouch = now;
-      this.react('hop', now, 450);
+      this.react(squid && this.special === 'switch' && now < this.specialUntil ? 'switch' : 'hop', now, 450);
     } else if (kind === 'done') {
       this.lastTouch = now;
       if (this.special === 'saved' && now < this.specialUntil) {
@@ -281,10 +327,13 @@ export class PetController {
       } else {
         this.react(current ? 'celebrate' : (this.mail ? 'mail' : 'wave'), now, 1450);
       }
+      if (squid && current && this.canTell() && !this.stage && !this.mail && this.random() < 0.18) {
+        this.requestStory('letterStory', now);
+      }
     } else if (kind === 'learned') {
       this.react('saved', now, 1000);
     } else if (kind === 'stop' || kind === 'cut' || kind === 'revoked') {
-      this.react('brake', now, 720);
+      this.react(squid && kind === 'cut' ? 'switch' : 'brake', now, 720);
     } else if (kind === 'failed' || kind === 'timeout' || kind === 'expired' || kind === 'network') {
       if (kind !== 'failed' || this.special !== 'error' || now >= this.specialUntil) {
         this.react(kind === 'failed' ? 'flip' : 'error', now, 1200);
@@ -294,6 +343,16 @@ export class PetController {
     } else if (kind === 'read' && !this.mail && this.special === 'mail') {
       this.specialUntil = 0;
     }
+  }
+
+  private canTell(): boolean {
+    return this.settings.species === 'squid' && !this.docked() && !this.down && !this.low &&
+      !this.scrolling && !this.reading && !this.paused && !this.recent && !this.body.held && !this.body.hiddenEdge;
+  }
+
+  private requestStory(action: string, now: number): void {
+    this.pendingStory = action;
+    this.storyUntil = now + 3000;
   }
 
   private working(now: number): string {
@@ -314,6 +373,9 @@ export class PetController {
   }
 
   press(x: number, y: number, now: number, gripX: number = x - this.body.x, gripY: number = y - this.body.y): void {
+    this.timeline.cancel();
+    this.pendingStory = '';
+    this.rail.stop();
     this.down = true;
     this.railMoving = false;
     this.wasSleeping = SLEEP.includes(this.action);
@@ -389,7 +451,7 @@ export class PetController {
     }
     if (this.body.held) {
       if (!this.dragMoved && Math.hypot(this.xLast - this.touchX, this.yLast - this.touchY) < 6) {
-        this.cancelTouch();
+        this.cancelTouch(now);
       } else {
         this.savePlace(now);
       }
@@ -409,7 +471,8 @@ export class PetController {
     this.schedule(now);
   }
 
-  cancelTouch(): void {
+  cancelTouch(now: number = this.currentAt): void {
+    this.currentAt = now;
     this.down = false;
     this.stroke = false;
     if (this.body.held) {
@@ -429,6 +492,21 @@ export class PetController {
     if (this.wasSleeping || SLEEP.includes(this.action)) {
       this.wasSleeping = false;
       this.play('wake', now, 870);
+    } else if (this.settings.species === 'squid') {
+      if (this.taps >= 5) {
+        this.taps = 0;
+        if (this.canTell() && !this.stage && !this.mail) {
+          this.personalUntil = 0;
+          this.specialUntil = 0;
+          this.timeline.start('inkStory', now, true);
+        } else {
+          this.play('splat', now, 1250);
+        }
+      } else if (this.taps >= 2) {
+        this.play(this.taps === 2 ? 'double' : this.taps === 3 ? 'annoyed' : 'warn', now, 960);
+      } else {
+        this.play(SQUID_TOUCH[Math.floor(this.random() * SQUID_TOUCH.length)], now, 1100);
+      }
     } else if (this.taps >= 5) {
       this.taps = 0;
       this.play('angry', now, 800);
@@ -448,6 +526,8 @@ export class PetController {
   windowPause(now: number): void {
     if (this.settings.enabled && this.settings.recent && !this.recent) {
       this.cancelTouch();
+      this.timeline.cancel();
+      this.rail.stop();
       this.poseBefore = this.body.x;
       this.recent = true;
       this.recentPose = this.mail ? 'mail' : this.stage ? 'busy' : SLEEP.includes(this.action) ? 'sleep' : 'edge';
@@ -486,17 +566,40 @@ export class PetController {
     if (this.automaticUntil > now) {
       return this.automatic;
     }
+    const squid = this.settings.species === 'squid';
     if (now - this.lastTouch >= 90000) {
+      if (this.canTell() && now - this.lastTouch >= 112000 && now >= this.nextDream) {
+        this.nextDream = now + 180000;
+        if (this.timeline.start('crabStory', now)) return 'crabStory';
+      }
       return (this.hour >= 23 || this.hour < 6) ? 'night' : (Math.floor(now / 6000) % 4 === 1 ? 'bubbles' : 'sleep');
     }
     if (now >= this.nextIdle) {
       const roaming = !this.anchored() && this.settings.roam && !this.low && !this.reading && !this.scrolling;
-      const pool = roaming && this.random() < [0.12, 0.32, 0.54][this.settings.energy] ? MOBILE : CALM;
+      if (this.canTell() && this.settings.roam && this.random() < 0.10) {
+        this.schedule(now);
+        const scene = this.random() < 0.5 ? 'mathStory' : 'bookStory';
+        if (this.timeline.start(scene, now)) return scene;
+      }
+      const moving = roaming && this.random() < [0.12, 0.32, 0.54][this.settings.energy];
+      let pool: string[] = moving ? MOBILE : CALM;
+      if (this.settings.dock === 'top') {
+        pool = ['topLook','topBlink','blink','topHeart','topStartle'];
+        if (this.settings.roam && this.settings.rail && !this.reading && !this.scrolling && !this.low &&
+          now - this.lastRailTrick >= 120000) pool.push('topSlip');
+      } else if (squid && !this.docked()) {
+        pool = moving ? MOBILE.concat(SQUID_TRAVEL) : CALM.concat(SQUID_CALM);
+        if (!moving) {
+          pool.push(this.hour >= 19 || this.hour < 6 ? 'lantern' : 'sun');
+          if (this.charging) pool.push('spark');
+        }
+      }
       let index = Math.floor(this.random() * pool.length);
       if (this.lastIdle === pool[index]) {
         index = (index + 1) % pool.length;
       }
       this.automatic = pool[index];
+      if (this.automatic === 'topSlip') this.lastRailTrick = now;
       this.lastIdle = this.automatic;
       this.automaticUntil = now + 1250 + this.random() * 1700;
       this.target = this.random() * this.body.right();
@@ -540,6 +643,19 @@ export class PetController {
     }
     if (now < this.automaticUntil && ['celebrate','mail','flee','return'].includes(this.automatic)) {
       return this.automatic;
+    }
+    if (!this.canTell() || this.mail || (this.stage && (this.stage !== 'write' || !this.busy))) {
+      this.timeline.cancel();
+      this.pendingStory = '';
+    } else if (this.timeline.active(now)) {
+      return this.timeline.action;
+    } else if (this.pendingStory) {
+      const scene = this.pendingStory;
+      this.pendingStory = '';
+      if (!this.stage && now <= this.storyUntil && this.timeline.start(scene, now)) return scene;
+    } else if (this.stage === 'write' && this.busy && !this.attemptedBusy && now - this.busySince >= 4200) {
+      this.attemptedBusy = true;
+      if (this.timeline.start('busyStory', now)) return 'busyStory';
     }
     if (this.stage && this.settings.work) {
       return this.working(now);
@@ -615,6 +731,9 @@ export class PetController {
     } else if (this.body.landed) {
       this.compressUntil = now + 145;
       if (this.body.grounded) {
+        if (this.canTell() && !this.stage && !this.mail && this.random() < 0.22) {
+          this.requestStory('fallStory', now);
+        }
         this.settings.position = limitTo(this.body.x / Math.max(1, this.body.right()), 0, 1);
         this.onPosition(this.settings.position);
       }
@@ -630,12 +749,15 @@ export class PetController {
     this.walk(dt);
     this.climb(dt, now);
     const fps = this.low || SLEEP.includes(this.action) ? 4 : this.settings.energy === 2 ? 12 : 8;
-    this.frame = Math.floor(Math.max(0, now - this.since) * fps / 1000) % 10;
+    const elapsed = now - (STORIES.includes(action) ? this.timeline.since : this.since);
+    this.frame = motionFrame(this.settings.species, action, elapsed, fps);
+    this.behavior.update(action, now);
   }
 
   moving(): boolean {
     return !this.paused && !this.recent && this.settings.enabled &&
-      (this.down || this.railMoving || !this.body.grounded || (!this.anchored() && TRANSIT.includes(this.action)));
+      (this.down || this.railMoving || (this.docked() && this.rail.attachedAt >= 0 &&
+        this.currentAt < this.rail.attachedAt + 400) || !this.body.grounded || (!this.anchored() && TRANSIT.includes(this.action)));
   }
 
   resting(): boolean {

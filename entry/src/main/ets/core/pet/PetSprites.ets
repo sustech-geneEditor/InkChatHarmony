@@ -380,6 +380,74 @@ export function drawPet(action: string, tick: number, busy: boolean = false, mai
   return f;
 }
 
+// Short legs share the weight in pairs. Claws stay on the lip through the flip.
+export function drawCrabTop(pose: string, tick: number, expression: string = 'idle'): PetFrame {
+  const f = new PetFrame();
+  const n = Math.abs(tick) % 10;
+  const walking = pose === 'topCrawl' || pose === 'topRush';
+  const step = Math.floor(n / 2) % 2;
+  const slip = pose === 'topSlip' ? [0,0,1,2,3,3,2,1,0,0][n] : 0;
+  let y = 6 - (walking ? step : n < 5 ? 0 : 1) - slip;
+  if (pose === 'topLook') y -= 2;
+  if (pose === 'topSleep') y += 2;
+  if (pose === 'topGrip' || pose === 'topTurnIn') y = 7;
+  const happy = pose === 'topHeart' || ['heart','celebrate','reunion','pet','shy','dance'].includes(expression);
+  const look = pose === 'topStartle' ? 'wake' : pose === 'topBlink' ? 'blink' :
+    pose === 'topTurn' ? 'observe' : expression;
+  f.stamp(4, y, SHELL);
+  eyes(f, look, n, y, pose === 'topSleep' || expression === 'sleep', happy);
+  if (pose === 'topTurnIn') {
+    if (n >= 2 && n <= 5) f.turn(1);
+    else if (n >= 6) f.turn(2);
+  } else if (pose !== 'topGrip') {
+    f.turn(2);
+  }
+  for (let i = 0; i < 6; i++) {
+    const lift = walking ? (i + step) % 2 : 0;
+    const x = 6 + 2 * i + (walking ? step : 0);
+    const y0 = (pose === 'topGrip' || pose === 'topTurnIn') ? 4 + step : lift * (pose === 'topRush' ? 3 : 2);
+    f.rect(x, y0, 2, 9 + slip - y0, 1);
+    f.rect(x, y0 + 1, 1, 7 + slip - y0, i % 2 === 0 ? 3 : 4);
+  }
+  for (let i = 0; i < 2; i++) {
+    const x = i === 0 ? 0 : 18;
+    const lifted = pose === 'topSlip' && !i ? slip * 2 : pose === 'topTurn' ? (i + step) % 2 : 0;
+    f.rect(x + 2, 4 + lifted, 3, 10 + slip - lifted, 1);
+    f.rect(x + 3, 5 + lifted, 1, 8 + slip - lifted, 3);
+    const close = pose === 'topSleep' || (i + step) % 2 === 0;
+    f.stamp(x, lifted, close ? CLAW_SHUT : CLAW_OPEN, i === 1);
+  }
+  if (pose === 'topHeart') f.stamp(8 + step, 17, HEART);
+  if (pose === 'topSleep') f.stamp(18, 15 + step, ['vvvv','..v.','.v..','vvvv']);
+  if (pose === 'topStartle' || pose === 'topSlip') f.star(3, 17 + step, 15);
+  return f;
+}
+
+export function crabTools(action: string, tick: number, busy: boolean): PetFrame {
+  const layer = new PetFrame();
+  accessories(layer, action, tick % 10, 7);
+  if (busy && action !== 'busy') layer.stamp(0, 2 + tick % 2, SWEAT);
+  return layer;
+}
+
+export function crabLetter(left: boolean, bottom: boolean): PetFrame {
+  const layer = new PetFrame();
+  layer.stamp(left ? 1 : 14, bottom ? 17 : 0, LETTER);
+  return layer;
+}
+
+export function crabCard(pose: string): PetFrame {
+  const frame = drawPet('edge', 0, pose === 'busy', pose === 'mail');
+  if (pose === 'sleep') {
+    frame.rect(8, 10, 2, 3, 4);
+    frame.rect(14, 10, 2, 3, 4);
+    frame.rect(8, 12, 3, 1, 7);
+    frame.rect(14, 12, 3, 1, 7);
+    frame.stamp(15, 0, ['vvvv','..v.','.v..','vvvv']);
+  }
+  return frame;
+}
+
 // A separate side pose keeps both eyes upright. The legs grip the wall in
 // alternating pairs. The right-hand pose is mirrored by the canvas renderer.
 export function drawRail(action: string, tick: number, walking: boolean, mail: boolean, busy: boolean): PetFrame {

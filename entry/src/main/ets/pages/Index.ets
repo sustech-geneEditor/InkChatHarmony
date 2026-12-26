@@ -81,6 +81,8 @@ struct Index {
   private gestureScroll: boolean = false;
   private listHeight: number = 0;
   private extraHeight: number = 0;
+  private headerBottom: number = 60;
+  @State private petFits: boolean = true;
   @State private petPrefs: PetPreferences = new PetPreferences();
   @State private alertPrefs: NotificationOptions = new NotificationOptions();
   @State private petField: PetLayout = new PetLayout();
@@ -319,7 +321,7 @@ struct Index {
         this.tasks.notifications.save(alerts);
       });
       this.tasks.pet.configure(clean, Date.now(), reset);
-      this.petPrefs = clean;
+      this.applyPetLayout(clean);
       this.alertPrefs = alerts;
       this.haptics = clean.haptics;
       this.closePanel();
@@ -329,27 +331,70 @@ struct Index {
     }
   }
 
+  // A rail change can change line wrapping. Preserve the reader's item and offset, not just a scroll percentage.
+  private applyPetLayout(next: PetPreferences): void {
+    const changed = this.petPrefs.dock !== next.dock || this.petPrefs.enabled !== next.enabled ||
+      this.petPrefs.size !== next.size;
+    this.petPrefs = next;
+    if (changed) this.preserveReading();
+  }
+
+  private preserveReading(): void {
+    if (!this.turns.length || this.gestureScroll || this.hidden) return;
+    if (this.follow) {
+      this.bottom();
+      return;
+    }
+    const id = this.current;
+    const index = this.anchor;
+    let offset = 0;
+    try {
+      offset = this.scroller.getItemRect(index).y;
+    } catch {
+      return;
+    }
+    clearTimeout(this.scrollTimer);
+    this.scrollTimer = setTimeout(() => {
+      if (!this.disposed && !this.hidden && !this.panel && !this.follow && !this.gestureScroll &&
+        this.current === id && index < this.turns.length) {
+        this.scroller.scrollToIndex(index, false, ScrollAlign.START, { extraOffset: LengthMetrics.vp(-offset) });
+        this.scheduleField();
+      }
+    }, 60);
+  }
+
   private updateField(scrolling: boolean = false): void {
     if (!this.petPrefs.enabled || this.screenWidth < 1 || this.composerY < 1 || this.disposed) {
       return;
     }
+    const fits = this.screenWidth >= this.petPrefs.size &&
+      this.composerY - this.extraHeight - this.headerBottom >= this.petPrefs.size + 96;
+    if (this.petFits !== fits) {
+      this.petFits = fits;
+      this.preserveReading();
+    }
+    if (!fits) return;
     const field = new PetLayout();
+    field.headerBottom = this.headerBottom;
+    const top = this.petPrefs.dock === 'top';
+    const origin = this.headerBottom + (top ? this.petPrefs.size : 0);
+    field.listTop = origin;
     field.width = this.screenWidth;
     field.floor = this.composerY + 4;
     field.scrolling = scrolling || this.gestureScroll;
     field.reading = !this.follow;
     if (this.turns.length) {
-      const bottom = this.listHeight + 60;
+      const bottom = this.listHeight + origin;
       if (field.scrolling || !this.listHeight) {
-        field.blocked.push(new PetRect(0, 60, field.width, Math.max(0, bottom - 60)));
+        field.blocked.push(new PetRect(0, origin, field.width, Math.max(0, bottom - origin)));
       } else {
         const end = Math.min(this.turns.length + (this.writing ? 1 : 0), this.anchor + 24);
         for (let i = this.anchor; i < end; i++) {
           try {
             const rect = this.scroller.getItemRect(i);
             if (rect.height > 0) {
-              const y = Math.max(60, 60 + rect.y - 4);
-              const height = Math.min(60 + rect.y + rect.height + 4, bottom) - y;
+              const y = Math.max(origin, origin + rect.y - 4);
+              const height = Math.min(origin + rect.y + rect.height + 4, bottom) - y;
               if (height <= 0) {
                 continue;
               }
@@ -363,29 +408,30 @@ struct Index {
               if (badge) {
                 const left = this.sideInset('left');
                 const right = this.sideInset('right');
-                const top = 60 + rect.y - this.petPrefs.size - 12;
+                const protectedTop = origin + rect.y - this.petPrefs.size - 12;
+                const start = Math.max(origin, protectedTop);
                 const extent = this.petPrefs.size + 20 + Math.max(1, count) * 40;
-                if (top + extent > 60 && top < bottom) {
-                  field.badges.push(new PetRect(left, top, Math.max(0, field.width - left - right),
-                    Math.min(bottom - top, extent)));
+                const stop = Math.min(bottom, protectedTop + extent);
+                if (stop > start) {
+                  field.badges.push(new PetRect(left, start, Math.max(0, field.width - left - right), stop - start));
                 }
               }
               field.blocked.push(new PetRect(x, y, field.width - x, height));
               if (!badge && x >= this.petPrefs.size + 10) {
                 field.platforms.push(new PetRect(0, y + height, x - 5, 1));
               }
-              if (!badge && y - 60 >= this.petPrefs.size) {
+              if (!badge && y - origin >= this.petPrefs.size) {
                 field.platforms.push(new PetRect(x, y, field.width - x, 1));
               }
             }
           } catch {
-            field.blocked = [new PetRect(0, 60, field.width, Math.max(0, bottom - 60))];
+            field.blocked = [new PetRect(0, origin, field.width, Math.max(0, bottom - origin))];
             break;
           }
         }
       }
     } else {
-      field.blocked.push(new PetRect(24, (field.floor + 60) / 2 - 48, field.width - 48, 96));
+      field.blocked.push(new PetRect(24, (field.floor + origin) / 2 - 48, field.width - 48, 96));
     }
     const baseY = this.composerY - (this.tasks.pet.docked() || (!this.turns.length && !this.localChange.saved) ?
       0 : this.petPrefs.size);
@@ -396,14 +442,14 @@ struct Index {
     }
     if (this.localChange.saved) {
       const left = this.sideInset('left');
-      const top = Math.max(60, extraTop - this.petPrefs.size - 12);
+      const top = Math.max(origin, extraTop - this.petPrefs.size - 12);
       field.badges.push(new PetRect(left, top, field.width - left - this.sideInset('right'), Math.max(0, baseY - top)));
     }
     this.petField = field;
   }
 
   private sideInset(side: string): number {
-    return this.petPrefs.enabled && this.petPrefs.dock === side ? this.petPrefs.size + 4 : 20;
+    return this.petFits && this.petPrefs.enabled && this.petPrefs.dock === side ? this.petPrefs.size + 4 : 20;
   }
 
   private scheduleField(): void {
@@ -422,11 +468,8 @@ struct Index {
     }
     const kind = event.kind;
     if (kind === 'position') {
-      const previous = this.petPrefs.dock;
-      this.petPrefs = cleanPreferences(this.tasks.pet.settings);
-      if (this.petPrefs.dock !== previous) {
-        this.bottom();
-      }
+      this.applyPetLayout(cleanPreferences(this.tasks.pet.settings));
+      this.updateField();
       this.scheduleField();
       return;
     }
@@ -2069,6 +2112,10 @@ struct Index {
         .onClick(() => this.newChat())
       }
     }.width('100%').height(60).padding({ left: 8, right: 8 })
+      .onAreaChange((old: Area, area: Area) => {
+        this.headerBottom = Number(area.position.y) + Number(area.height);
+        this.scheduleField();
+      })
   }
 
   @Builder
@@ -2125,8 +2172,8 @@ struct Index {
             .fontSize(14).lineHeight(22).fontColor($r('app.color.secondary')).textAlign(TextAlign.Center).margin({ left: 36, right: 36 })
         }
       }.layoutWeight(1).width('100%').justifyContent(FlexAlign.Center)
-        .padding({ left: this.petPrefs.enabled && this.petPrefs.dock === 'left' ? this.petPrefs.size + 4 : 0,
-          right: this.petPrefs.enabled && this.petPrefs.dock === 'right' ? this.petPrefs.size + 4 : 0 })
+        .padding({ left: this.petFits && this.petPrefs.enabled && this.petPrefs.dock === 'left' ? this.petPrefs.size + 4 : 0,
+          right: this.petFits && this.petPrefs.enabled && this.petPrefs.dock === 'right' ? this.petPrefs.size + 4 : 0 })
     } else {
       List({ space: 22, scroller: this.scroller }) {
         ForEach(this.turns, (turn: Turn, index: number) => {
@@ -2200,8 +2247,8 @@ struct Index {
           }
         }
       }.layoutWeight(1).width('100%').padding({ top: 12, bottom: 12,
-        left: this.petPrefs.enabled && this.petPrefs.dock === 'left' ? this.petPrefs.size + 4 : 20,
-        right: this.petPrefs.enabled && this.petPrefs.dock === 'right' ? this.petPrefs.size + 4 : 20 })
+        left: this.petFits && this.petPrefs.enabled && this.petPrefs.dock === 'left' ? this.petPrefs.size + 4 : 20,
+        right: this.petFits && this.petPrefs.enabled && this.petPrefs.dock === 'right' ? this.petPrefs.size + 4 : 20 })
         .onAreaChange((oldArea: Area, area: Area) => { this.listHeight = Number(area.height); this.scheduleField(); })
         .onScrollIndex((first: number) => { this.anchor = Math.max(0, first); })
         .onTouch((event: TouchEvent) => {
@@ -2264,8 +2311,8 @@ struct Index {
           .backgroundColor($r('app.color.surface')).onClick(() => this.showQueue())
       }
     }.width('100%').padding({
-      left: this.petPrefs.enabled && this.petPrefs.dock === 'left' ? this.petPrefs.size + 4 : 14,
-      right: this.petPrefs.enabled && this.petPrefs.dock === 'right' ? this.petPrefs.size + 4 : 14
+      left: this.petFits && this.petPrefs.enabled && this.petPrefs.dock === 'left' ? this.petPrefs.size + 4 : 14,
+      right: this.petFits && this.petPrefs.enabled && this.petPrefs.dock === 'right' ? this.petPrefs.size + 4 : 14
     }).onAreaChange((old: Area, area: Area) => {
       this.extraHeight = Number(area.height);
       this.scheduleField();
@@ -2580,16 +2627,19 @@ struct Index {
     Stack({ alignContent: Alignment.Start }) {
       Column() {
         this.HeaderBar()
+        if (this.petFits && this.petPrefs.enabled && this.petPrefs.dock === 'top') {
+          Row().height(this.petPrefs.size).width('100%').hitTestBehavior(HitTestMode.None)
+        }
         this.Messages()
         this.InputExtras()
-        if (this.petPrefs.enabled && (this.turns.length || this.localChange.saved) &&
-          this.petPrefs.dock !== 'left' && this.petPrefs.dock !== 'right') {
+        if (this.petFits && this.petPrefs.enabled && (this.turns.length || this.localChange.saved) &&
+          (this.petPrefs.dock === 'floor' || this.petPrefs.dock === 'placed')) {
           Row().height(this.petPrefs.size).width('100%').hitTestBehavior(HitTestMode.None)
         }
         this.InputBar()
       }.width('100%').height('100%').backgroundColor($r('app.color.launch_background'))
         .enabled(this.panel === '' && !this.vaultBusy).visibility(this.panel === 'settings' || this.panel === 'memory' || this.panel === 'recall' || this.panel === 'sources' ? Visibility.Hidden : Visibility.Visible)
-      if (this.petReady && this.petPrefs.enabled && !this.panel) {
+      if (this.petReady && this.petFits && this.petPrefs.enabled && !this.panel) {
         PetLayer({ controller: this.tasks.pet, field: this.petField, petSize: this.petPrefs.size, onEnvelope: () => this.envelope() })
       }
       if (this.panel === 'history') {

@@ -3,6 +3,8 @@ import { limitTo } from './PetPhysics';
 import { sensitiveSearch } from '../WebSearch';
 
 export class PetPreferences {
+  // Existing 3.1 preferences have no species. Keep all other fields, including enabled.
+  species: string = 'squid';
   enabled: boolean = true;
   name: string = '墨仔';
   size: number = 72;
@@ -17,7 +19,7 @@ export class PetPreferences {
   recent: boolean = true;
   position: number = 0.12;
   vertical: number = 1;
-  // floor, placed, left or right. Only the user's choice is persisted.
+  // floor, placed, left, right or top. topDock is the separate recent-card fallback.
   dock: string = 'floor';
   rail: boolean = true;
   lastVisit: number = 0;
@@ -26,6 +28,7 @@ export class PetPreferences {
 
 export function cleanPreferences(raw: PetPreferences): PetPreferences {
   const clean = new PetPreferences();
+  clean.species = raw.species === undefined || raw.species === 'squid' ? 'squid' : 'crab';
   clean.enabled = raw.enabled !== false;
   clean.name = typeof raw.name === 'string' && !sensitiveSearch(raw.name) ?
     Array.from(raw.name.trim().replace(/[\r\n\t]/g, '')).slice(0, 12).join('') || '墨仔' : '墨仔';
@@ -41,7 +44,14 @@ export function cleanPreferences(raw: PetPreferences): PetPreferences {
   clean.recent = raw.recent !== false;
   clean.position = Number.isFinite(raw.position) ? limitTo(raw.position, 0, 1) : 0.12;
   clean.vertical = Number.isFinite(raw.vertical) ? limitTo(raw.vertical, 0, 1) : 1;
-  clean.dock = ['placed','left','right'].includes(raw.dock) ? raw.dock : 'floor';
+  clean.dock = ['placed','left','right','top'].includes(raw.dock) ? raw.dock : 'floor';
+  if (clean.dock === 'top') {
+    clean.vertical = 0;
+  } else if (clean.dock === 'left' || clean.dock === 'right') {
+    clean.position = clean.dock === 'left' ? 0 : 1;
+  } else if (clean.dock === 'floor') {
+    clean.vertical = 1;
+  }
   if (clean.gravity && clean.dock === 'placed') {
     // A saved mid-air placement from a drag-only build is no longer a platform.
     clean.dock = 'floor';

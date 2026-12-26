@@ -37,7 +37,7 @@ export class PetPhysics {
   floor: number = 640;
   width: number = 360;
   size: number = 72;
-  top: number = 58;
+  top: number = 60;
   grounded: boolean = true;
   held: boolean = false;
   hiddenEdge: boolean = false;
@@ -54,11 +54,11 @@ export class PetPhysics {
   private grabbedX: number = 0;
   private grabbedY: number = 0;
 
-  bounds(width: number, floor: number, size: number): void {
+  bounds(width: number, floor: number, size: number, headerBottom: number = this.top): void {
     this.width = Math.max(1, width);
     this.size = size;
     this.floor = Math.max(0, floor);
-    this.top = Math.min(58, Math.max(0, floor - size));
+    this.top = limitTo(headerBottom, 0, Math.max(0, floor - size));
     this.x = limitTo(this.x, 0, this.right());
     this.y = limitTo(this.y, this.top, this.bottom());
     if (!this.held && this.grounded) {

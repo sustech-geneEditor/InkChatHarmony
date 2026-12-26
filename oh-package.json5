@@ -1,7 +1,7 @@
 {
   "modelVersion": "5.0.0",
   "name": "inkchat",
-  "version": "3.1.0",
+  "version": "3.2.0",
   "description": "墨聊 · HarmonyOS",
   "dependencies": {},
   "devDependencies": {}

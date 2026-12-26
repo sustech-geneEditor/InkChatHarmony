@@ -2,10 +2,13 @@ import { displaySync } from '@kit.ArkGraphics2D';
 import { batteryInfo } from '@kit.BasicServicesKit';
 import { PetController } from '../core/pet/PetController';
 import { PetRect, limitTo } from '../core/pet/PetPhysics';
-import { drawPet, drawRail, PET_COLORS, PetFrame } from '../core/pet/PetSprites';
+import { PetImage, PetRenderer, liveLook, previewLook } from '../core/pet/PetRenderer';
+import { motionLength, STORIES } from '../core/pet/PetTimeline';
 import { pulse } from './Haptics';
 
 export class PetLayout {
+  headerBottom: number = 60;
+  listTop: number = 60;
   width: number = 0;
   floor: number = 0;
   blocked: PetRect[] = [];
@@ -15,42 +18,47 @@ export class PetLayout {
   reading: boolean = false;
 }
 
-// Paint horizontal runs at integer device-pixel boundaries. No filtered bitmap resize.
-function paintPet(ctx: CanvasRenderingContext2D, grid: PetFrame, size: number, mirror: boolean, density: number): void {
-  ctx.clearRect(0, 0, size, size);
-  const edges: number[] = [];
-  for (let x = 0; x <= 24; x++) {
-    edges.push(Math.round(size * density * x / 24) / density);
-  }
-  for (let y = 0; y < 24; y++) {
-    let i = 0;
-    while (i < 24) {
-      const color = grid.cells[24 * y + i];
-      let end = i + 1;
-      while (end < 24 && grid.cells[24 * y + end] === color) {
-        end++;
-      }
-      if (color) {
-        const left = mirror ? 24 - end : i;
-        const right = mirror ? 24 - i : end;
-        ctx.fillStyle = PET_COLORS[color];
-        ctx.fillRect(edges[left], edges[y], edges[right] - edges[left], edges[y + 1] - edges[y]);
-      }
-      i = end;
+// Paint integer device-pixel runs. All previews and the live pet share a single bounded atlas.
+const renderer = new PetRenderer();
+
+function preparePet(ui: UIContext, species: string): void {
+  if (species === 'squid' && !renderer.ready()) {
+    try {
+      const host = ui.getHostContext();
+      if (host) renderer.load(host.resourceManager.getRawFileContentSync('mozi.bin'));
+    } catch {
+      // The original bundled crab remains available even if a resource cannot be opened.
     }
   }
 }
 
-function edgeFrame(pose: string): PetFrame {
-  const frame = drawPet('edge', 0, pose === 'busy', pose === 'mail');
-  if (pose === 'sleep') {
-    frame.rect(8, 10, 2, 3, 4);
-    frame.rect(14, 10, 2, 3, 4);
-    frame.rect(8, 12, 3, 1, 7);
-    frame.rect(14, 12, 3, 1, 7);
-    frame.stamp(15, 0, ['vvvv','..v.','.v..','vvvv']);
+function paintPet(ctx: CanvasRenderingContext2D, image: PetImage, size: number, density: number,
+  hitTest: boolean = false): Rectangle[] {
+  ctx.clearRect(0, 0, size, size);
+  const g = image.size;
+  const edges: number[] = [];
+  const hits: Rectangle[] = [];
+  for (let x = 0; x <= g; x++) edges.push(Math.round(size * density * x / g) / density);
+  for (let y = 0; y < g; y++) {
+    let i = 0;
+    let start = -1;
+    while (i < g) {
+      const color = image.cells[g * y + i];
+      let end = i + 1;
+      while (end < g && image.cells[g * y + end] === color) end++;
+      if (color) {
+        if (start < 0) start = i;
+        ctx.fillStyle = image.colors[color];
+        ctx.fillRect(edges[i], edges[y], edges[end] - edges[i], edges[y+1] - edges[y]);
+      }
+      if (hitTest && start >= 0 && (end === g || !image.cells[g*y+end])) {
+        hits.push({ x: edges[start], y: edges[y], width: edges[end]-edges[start], height: edges[y+1]-edges[y] });
+        start = -1;
+      }
+      i = end;
+    }
   }
-  return frame;
+  return hits;
 }
 
 @Component
@@ -72,9 +80,12 @@ export struct PetLayer {
   private finger: number = -1;
   private offsetX: number = 0;
   private offsetY: number = 0;
-  private reverseMail: boolean = false;
+  private downX: number = 0;
+  private downY: number = 0;
+  private downAt: number = 0;
+  private shown?: PetImage;
   private previous: number = 0;
-  private edges: Map<string, PetFrame> = new Map<string, PetFrame>();
+
   @State private x: number = 0;
   @State private y: number = 0;
   @State private angle: number = 0;
@@ -87,7 +98,8 @@ export struct PetLayer {
     this.density = this.getUIContext().vp2px(1);
     this.controller.onHaptic = () => pulse(this.controller.settings.haptics);
     this.controller.notify = () => this.update();
-    ['edge','busy','sleep','mail'].forEach((name: string) => { this.edges.set(name, edgeFrame(name)); });
+    preparePet(this.getUIContext(), this.controller.settings.species);
+    renderer.preload(this.controller.settings.species);
     try {
       this.sync = displaySync.create();
       this.sync.setExpectedFrameRateRange({ min: 30, expected: 60, max: 60 });
@@ -111,7 +123,7 @@ export struct PetLayer {
       // The window may have disappeared first.
     }
     this.sync = undefined;
-    this.edges.clear();
+    this.shown = undefined;
   }
 
   private layoutChanged(): void {
@@ -119,7 +131,8 @@ export struct PetLayer {
     if (field.width > 0 && field.floor > 0) {
       this.controller.reading = field.reading;
       this.controller.scrolling = field.scrolling;
-      this.controller.layout(field.width, field.floor, field.blocked, field.scrolling ? [] : field.platforms, field.badges);
+      this.controller.layout(field.width, field.floor, field.blocked, field.scrolling ? [] : field.platforms,
+        field.badges, field.headerBottom, true);
       this.update();
     }
   }
@@ -177,62 +190,46 @@ export struct PetLayer {
       return;
     }
     const now = Date.now();
+    if (pet.recent || pet.paused) {
+      this.envelopeTap = false;
+      this.finger = -1;
+    } else if (this.envelopeTap) {
+      this.rest();
+      return;
+    }
     if (!pet.recent) {
       this.battery(now);
       pet.tick(now);
     }
     const b = pet.body;
-    const rail = pet.docked() && !b.held && !pet.recent;
-    const edge = pet.recent || (!pet.anchored() && pet.settings.topDock && pet.settings.recent && !pet.moving() && !pet.stage && pet.action === 'idle');
-    const pose = pet.recent ? pet.recentPose : 'edge';
-    const action = edge ? 'edge' : pet.action;
-    const carrying = !edge && pet.mail && !b.held && !['spin','climb','flip'].includes(action);
-    const key = edge ? pose + '-edge' : action + '-' + pet.frame + '-' + pet.mirror + '-' + carrying + '-' + pet.busy +
-      '-' + (rail ? pet.settings.dock : '') + '-' + pet.railMoving;
-    const dx = edge ? (pet.recent ? Math.round((this.field.width - this.petSize) / 2) :
+    const look = liveLook(pet, now);
+    const idleCard = !pet.recent && !pet.anchored() && pet.settings.topDock && pet.settings.recent &&
+      this.field.width / 2 >= 110 + this.petSize && !pet.moving() && !pet.stage && !pet.mail && pet.action === 'idle';
+    if (idleCard) look.card = 'edge';
+    const dx = look.card ? (pet.recent ? Math.round((this.field.width - this.petSize) / 2) :
       limitTo(54, 0, this.field.width - this.petSize)) : b.x;
-    const dy = edge ? -Math.round(this.petSize * 0.18) : b.y;
-    if (this.x !== dx) {
-      this.x = dx;
-    }
-    if (this.y !== dy) {
-      this.y = dy;
-    }
+    const dy = look.card ? -Math.round(this.petSize * 0.18) : b.y;
+    if (this.x !== dx) this.x = dx;
+    if (this.y !== dy) this.y = dy;
+    const hide = b.hiddenEdge && pet.docked() && !b.held && !pet.recent;
+    const key = hide ? 'no-safe-space' : look.key();
     if (this.lastDraw !== key || this.previous !== this.petSize) {
       this.previous = this.petSize;
       this.lastDraw = key;
-      const frame = edge ? (this.edges.get(pose) ?? edgeFrame(pose)) :
-        (rail ? drawRail(action, pet.frame, pet.railMoving, carrying, pet.busy) :
-          drawPet(action, pet.frame, pet.busy, carrying && action !== 'mail'));
-      const reverse = rail ? pet.settings.dock === 'right' : !edge && pet.mirror && !carrying;
-      this.reverseMail = rail && reverse;
-      paintPet(this.ctx, frame, this.petSize, reverse, this.density);
-      this.letter = carrying;
-      // Use scanline runs to exclude every transparent gap, including between the legs.
-      const hits: Rectangle[] = [];
-      const unit = this.petSize / 24;
-      for (let j = 0; j < 24; j++) {
-        let start = -1;
-        for (let i = 0; i <= 24; i++) {
-          const filled = i < 24 && frame.cells[j * 24 + i] !== 0;
-          if (!filled && start >= 0) {
-            hits.push({ x: (reverse ? 24 - i : start) * unit, y: j * unit, width: (i - start) * unit, height: unit });
-            start = -1;
-          } else if (filled && start < 0) {
-            start = i;
-          }
-        }
-      }
-      this.region = hits;
-      this.angle = rail || b.held ? 0 :
-        (action === 'tilt' || action === 'dance' ? (pet.frame < 5 ? -7 : 6) : 0);
-      this.squash = action === 'bounce' || action === 'land' ? 0.84 : 1;
+      const frame = hide ? new PetImage(24, []) : renderer.render(look);
+      this.shown = frame;
+      this.letter = !!frame.letter;
+      this.region = paintPet(this.ctx, frame, this.petSize, this.density, true);
+      const tilt = look.species === 'crab' && !look.pose && !look.card && !this.letter && !b.held;
+      this.angle = tilt && ['tilt','dance'].includes(look.action) ? (pet.frame < 5 ? -7 : 6) : 0;
+      this.squash = tilt && ['bounce','land'].includes(look.action) ? 0.84 : 1;
     }
     if (pet.recent || pet.paused) {
       this.rest();
       return;
     }
-    this.cadence(pet.moving(), pet.resting() ? 500 : pet.low ? 250 : pet.settings.energy === 2 ? 83 : 125);
+    this.cadence(pet.moving(), pet.resting() ? 500 : pet.low ? 250 : STORIES.includes(pet.action) ?
+      100 : pet.settings.energy === 2 ? 83 : 125);
   }
 
   private touch(event: TouchEvent): void {
@@ -241,12 +238,13 @@ export struct PetLayer {
     const pet = this.controller;
     if (!point || pet.recent || event.type === TouchType.Cancel) {
       this.finger = -1;
-      pet.cancelTouch();
+      pet.cancelTouch(now);
       this.envelopeTap = false;
+      this.update();
       return;
     }
     if (event.type === TouchType.Down) {
-      if (this.finger !== -1 && event.touches.length > 1) {
+      if (this.finger !== -1 && this.finger !== point.id) {
         return;
       }
       this.finger = point.id;
@@ -258,23 +256,27 @@ export struct PetLayer {
     const x = point.windowX - this.offsetX;
     const y = point.windowY - this.offsetY;
     if (event.type === TouchType.Down) {
-      const localX = this.reverseMail ? this.petSize - point.x : point.x;
-      this.envelopeTap = this.letter && localX >= this.petSize * 0.54 && point.y <= this.petSize * 0.42;
-      if (!this.envelopeTap) {
-        pet.press(x, y, now, point.x, point.y);
-      }
-    } else if (event.type === TouchType.Move && !this.envelopeTap) {
-      pet.move(x, y, now);
-    } else if (event.type === TouchType.Up) {
-      this.finger = -1;
-      if (this.envelopeTap) {
+      this.downX = x;
+      this.downY = y;
+      this.downAt = now;
+      this.envelopeTap = !!this.shown?.letterAt(point.x, point.y, this.petSize);
+      if (!this.envelopeTap) pet.press(x, y, now, point.x, point.y);
+    } else {
+      // A drag that starts on the envelope is still a drag. Use the original local grab offset.
+      if (this.envelopeTap && Math.hypot(x - this.downX, y - this.downY) >= 6) {
         this.envelopeTap = false;
-        this.onEnvelope();
-        return;
+        pet.press(this.downX, this.downY, this.downAt, this.downX - this.x, this.downY - this.y);
       }
-      // The last move may be coalesced into the up event on a fast swipe.
-      pet.move(x, y, now);
-      pet.release(now);
+      if (!this.envelopeTap) pet.move(x, y, now);
+      if (event.type === TouchType.Up) {
+        this.finger = -1;
+        if (this.envelopeTap) {
+          this.envelopeTap = false;
+          if (pet.mail && this.shown?.letterAt(x-this.x, y-this.y, this.petSize)) this.onEnvelope();
+        } else {
+          pet.release(now);
+        }
+      }
     }
     this.update();
   }
@@ -284,7 +286,7 @@ export struct PetLayer {
       .position({ x: this.x, y: this.y })
       .responseRegion(this.region)
       .hitTestBehavior(HitTestMode.Block)
-      .accessibilityText(this.controller.settings.name + (this.letter ? '，有新回复，点击信封查看' : '，点击玩耍，拖到两边可以沿边爬'))
+      .accessibilityText(this.controller.settings.name + (this.letter ? '，有新回复，点击信封查看' : '，点击玩耍，拖到左右边框或标题栏下沿可以爬行'))
       .rotate({ angle: this.angle })
       .scale({ x: 2 - this.squash, y: this.squash, centerY: '100%' })
       .onTouch((event: TouchEvent) => this.touch(event))
@@ -298,7 +300,9 @@ export struct PetLayer {
 
 @Component
 export struct PetPreview {
-  @Prop @Watch('draw') action: string = 'wave';
+  @Prop @Watch('restart') action: string = 'wave';
+  @Prop @Watch('restart') species: string = 'squid';
+  @Prop @Watch('draw') dock: string = 'floor';
   @Prop @Watch('draw') petSize: number = 72;
   private ctx: CanvasRenderingContext2D = new CanvasRenderingContext2D(new RenderingContextSettings(false));
   private timer: number = -1;
@@ -306,9 +310,25 @@ export struct PetPreview {
   private ready: boolean = false;
 
   private draw(): void {
-    if (this.ready) {
-      paintPet(this.ctx, drawPet(this.action, this.frame), this.petSize, false, this.getUIContext().vp2px(1));
+    if (!this.ready) return;
+    const image = renderer.render(previewLook(this.species, this.action, this.frame, this.dock));
+    paintPet(this.ctx, image, this.petSize, this.getUIContext().vp2px(1));
+    if (this.species === 'squid' && this.action === 'web') {
+      const s = this.petSize;
+      this.ctx.fillStyle = '#A184E8';
+      if (this.dock === 'left' || this.dock === 'right') {
+        this.ctx.fillRect(this.dock === 'left' ? 0 : s - 1, 0, 1, s);
+      } else {
+        this.ctx.fillRect(0, this.dock === 'top' ? 0 : s - 1, s, 1);
+      }
     }
+  }
+
+  private restart(): void {
+    this.frame = 0;
+    if (!this.ready) return;
+    preparePet(this.getUIContext(), this.species);
+    this.draw();
   }
 
   aboutToDisappear(): void {
@@ -319,10 +339,10 @@ export struct PetPreview {
   build() {
     Canvas(this.ctx).width(this.petSize).height(this.petSize).onReady(() => {
       this.ready = true;
-      this.draw();
+      this.restart();
       clearInterval(this.timer);
       this.timer = setInterval(() => {
-        this.frame = (this.frame + 1) % 10;
+        this.frame = (this.frame + 1) % motionLength(this.species, this.action);
         this.draw();
       }, 100);
     })
