@@ -3,7 +3,7 @@ import { FileResult, FileMeta, FilePage, validateFile } from './FileTypes';
 import { fileSecret } from './FileText';
 import { PictureData, PdfData } from './MediaCodec';
 import { clearScratch, scratchPdf, removeScratch } from './FilePicker';
-import { FileWorkers } from './Workers';
+import { inspectOffice, FileWorkers } from './Workers';
 
 export class DocumentReader {
   store: AttachmentStore;
@@ -47,16 +47,21 @@ export class DocumentReader {
       meta.width = picture.width;
       meta.height = picture.height;
       file.thumbnail = picture.images[0] ?? '';
+      if (picture.previewFailed) { meta.previewIssue = '缩略图失败，点此预览'; }
     } else if (meta.kind === 'pdf') {
       const path = await scratchPdf(this.dir, file.bytes);
       try {
         const pdf = await this.workers.pdf(path, password, 1, 1, 'inspect');
         meta.pages = pdf.count;
+        meta.encrypted = !!pdf.encrypted;
+        if (pdf.outline?.length) { meta.outline = pdf.outline; }
         meta.protectedPdf = !!password;
         if (password) { this.passwords.set(meta.id, password); }
       } finally {
         await removeScratch(path);
       }
+    } else if (['word', 'slides', 'sheet'].includes(meta.kind) || /\.ipynb$/i.test(meta.name)) {
+      await inspectOffice(file);
     } else {
       const text = await this.workers.text(file.bytes);
       meta.lines = text.lines;
@@ -142,7 +147,7 @@ export class DocumentReader {
       while (i <= last) {
         if (!live()) { throw new Error('已取消读取。'); }
         const cache = this.cached(thread, meta, i);
-        if (cache && (!ocr || cache.source !== 'scan')) {
+        if (cache && cache.source !== 'failed' && (!ocr || cache.source !== 'scan')) {
           if (!visit(cache)) { return; }
           i++;
           if (i % 24 === 0) { await yieldFileWork(); }
@@ -155,7 +160,7 @@ export class DocumentReader {
         // A nearby index read must never replace text that has already been recognized.
         while (n < limit) {
           const next = this.cached(thread, meta, i + n);
-          if (next && (!ocr || next.source !== 'scan')) { break; }
+          if (next && next.source !== 'failed' && (!ocr || next.source !== 'scan')) { break; }
           n++;
         }
         const result = await this.pdf(path, meta, i, n, ocr ? 'text' : 'index', live);

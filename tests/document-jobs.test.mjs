@@ -48,9 +48,9 @@ test('declining estimate preserves the draft, without creating a job or consumin
 test('an old estimate cannot be accepted on a changed draft',async t=>{
   const {p,x,send,approve}=await book(t);await send('总结全文');p.draft='读第二页';await approve();assert.equal(x.requests.length,0);
 });
-test('short one-request reading goes directly to a final answer',async t=>{
-  const {p,x,send,reply}=await book(t,1);await send('总结全文');
-  assert.equal(x.dialogs.length,0);assert.equal(x.requests.length,1);await reply('摘要 [F1]');
+test('short one-request full reading asks before its one final request',async t=>{
+  const {p,x,send,reply,approve}=await book(t,1);await send('总结全文');
+  assert.equal(x.dialogs.length,1);assert.equal(x.requests.length,0);await approve();assert.equal(x.requests.length,1);await reply('摘要 [F1]');
   assert.equal(p.turns[1].fileCitations[0].page,1);
 });
 test('ordinary file-only analysis is never an implicit multi-call book job',async t=>{

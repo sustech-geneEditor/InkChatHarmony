@@ -8,13 +8,15 @@ export function yieldFileWork(): Promise<void> {
 
 export function sameRefs(a: FileRef[], b: FileRef[]): boolean {
   return a.length === b.length && a.every((r: FileRef, i: number): boolean =>
-    r.id === b[i].id && !!r.detail === !!b[i].detail && !!r.ocr === !!b[i].ocr);
+    r.id === b[i].id && !!r.detail === !!b[i].detail && !!r.ocr === !!b[i].ocr &&
+    (r.focus || 0) === (b[i].focus || 0) && !!r.pagesOnly === !!b[i].pagesOnly);
 }
 
 // Storage ownership is checked independently of the runner's per-turn capability list.
 export class AttachmentStore {
   private db: MemoryDatabase;
   private temporary: Map<string, FileResult> = new Map<string, FileResult>();
+  private privatePositions: Map<string, number> = new Map<string, number>();
   private privateDraft: FileRef[] = [];
   private privateSent: Set<string> = new Set<string>();
   private privateQueue: Map<string, FileRef[]> = new Map<string, FileRef[]>();
@@ -25,6 +27,7 @@ export class AttachmentStore {
 
   clearTemporary(): void {
     this.temporary.clear();
+    this.privatePositions.clear();
     this.privateDraft = [];
     this.privateSent.clear();
     this.privateQueue.clear();
@@ -41,8 +44,13 @@ export class AttachmentStore {
       if (owner === 'draft') { return cloneRefs(this.privateDraft); }
       return cloneRefs(this.privateQueue.get(owner) ?? []);
     }
-    return this.db.rows('SELECT id,detail,ocr FROM attachment_refs WHERE space=? AND thread=? AND owner=? ORDER BY seq',
-      [this.db.space, thread, owner]).map((r: string[]): FileRef => new FileRef(r[0], r[1] === '1', r[2] === '1'));
+    return this.db.rows('SELECT id,detail,ocr,focus,pages_only FROM attachment_refs WHERE space=? AND thread=? AND owner=? ORDER BY seq',
+      [this.db.space, thread, owner]).map((r: string[]): FileRef => {
+        const ref = new FileRef(r[0], r[1] === '1', r[2] === '1');
+        ref.focus = Number(r[3]) || 0;
+        ref.pagesOnly = r[4] === '1';
+        return ref;
+      });
   }
 
   meta(thread: string, id: string): FileMeta {
@@ -58,6 +66,19 @@ export class AttachmentStore {
     return meta;
   }
 
+  position(thread: string, id: string): number {
+    this.meta(thread, id);
+    if (thread === TEMPORARY_ID) { return this.privatePositions.get(id) ?? 0; }
+    return Number(this.db.first('SELECT position FROM file_positions WHERE id=?', [id])) || 0;
+  }
+
+  rememberPosition(thread: string, id: string, value: number): void {
+    const meta = this.meta(thread, id);
+    if (!Number.isSafeInteger(value) || value < 1 || value > (meta.kind === 'pdf' ? meta.pages : meta.lines)) { return; }
+    if (thread === TEMPORARY_ID) { this.privatePositions.set(id, value); }
+    else { this.db.run('INSERT OR REPLACE INTO file_positions VALUES(?,?)', [id, value]); }
+  }
+
   thumbnail(thread: string, id: string): string {
     if (thread === TEMPORARY_ID) { return this.temporary.get(id)?.thumbnail ?? ''; }
     return this.db.first('SELECT thumb FROM attachments WHERE space=? AND thread=? AND id=?', [this.db.space, thread, id]);
@@ -68,7 +89,13 @@ export class AttachmentStore {
   }
 
   validate(thread: string, refs: FileRef[]): void {
-    checkFiles(refs.map((r: FileRef): FileMeta => this.meta(thread, r.id)));
+    checkFiles(refs.map((r: FileRef): FileMeta => {
+      const meta = this.meta(thread, r.id);
+      if (r.focus && (!Number.isSafeInteger(r.focus) || r.focus < 0 || r.focus > (meta.kind === 'pdf' ? meta.pages : meta.lines))) {
+        throw new Error('指定位置超出文件范围。');
+      }
+      return meta;
+    }));
   }
 
   // Read one small block per query. ArkData cannot safely expose a whole PDF in a cursor row.
@@ -128,8 +155,8 @@ export class AttachmentStore {
   private writeRefs(thread: string, owner: string, refs: FileRef[]): void {
     this.db.run('DELETE FROM attachment_refs WHERE space=? AND thread=? AND owner=?', [this.db.space, thread, owner]);
     refs.forEach((r: FileRef, index: number) => {
-      this.db.run('INSERT INTO attachment_refs VALUES(?,?,?,?,?,?,?)',
-        [this.db.space, thread, owner, index, r.id, r.detail ? 1 : 0, r.ocr ? 1 : 0]);
+      this.db.run('INSERT INTO attachment_refs VALUES(?,?,?,?,?,?,?,?,?)',
+        [this.db.space, thread, owner, index, r.id, r.detail ? 1 : 0, r.ocr ? 1 : 0, r.focus || 0, r.pagesOnly ? 1 : 0]);
     });
   }
 
@@ -138,7 +165,7 @@ export class AttachmentStore {
       const keep = new Set<string>(this.privateSent);
       this.privateDraft.forEach((r: FileRef) => { keep.add(r.id); });
       this.privateQueue.forEach((refs: FileRef[]) => refs.forEach((r: FileRef) => { keep.add(r.id); }));
-      prior.forEach((r: FileRef) => { if (!keep.has(r.id)) { this.temporary.delete(r.id); } });
+      prior.forEach((r: FileRef) => { if (!keep.has(r.id)) { this.temporary.delete(r.id); this.privatePositions.delete(r.id); } });
       return;
     }
     prior.forEach((r: FileRef) => {
@@ -147,24 +174,31 @@ export class AttachmentStore {
       const args: string[] = [r.id, r.id, r.id, this.db.space, thread];
       this.db.run('DELETE FROM attachment_chunks' + where, args);
       this.db.run('DELETE FROM attachment_pages' + where, args);
+      this.db.run('DELETE FROM file_positions' + where, args);
       this.db.run('DELETE FROM attachments' + where, args);
     });
   }
 
-  async add(thread: string, file: FileResult, live: () => boolean): Promise<FileRef[]> {
+  async add(thread: string, file: FileResult, live: () => boolean, position?: () => number): Promise<FileRef[]> {
     const space = this.db.space;
     const meta = file.meta;
     const id = meta.id;
     const before = this.refs(thread);
-    const refs = before.concat([new FileRef(id)]);
+    const updated = (current: FileRef[]): FileRef[] => {
+      checkFiles(current.map((r: FileRef): FileMeta => this.meta(thread, r.id)).concat([meta]));
+      const refs = current.slice();
+      const at = position ? Math.min(Math.max(0, position()), current.length) : current.length;
+      refs.splice(at, 0, new FileRef(id));
+      return refs;
+    };
     const check = (): void => {
-      if (this.db.space !== space || !live() || !sameRefs(this.refs(thread), before)) {
+      if (this.db.space !== space || !live() || (!position && !sameRefs(this.refs(thread), before))) {
         throw new Error('对话或草稿已变化，本次未添加附件。');
       }
     };
     check();
     if (file.bytes.length !== meta.size) { throw new Error('附件数据不完整。'); }
-    checkFiles(before.map((r: FileRef): FileMeta => this.meta(thread, r.id)).concat([meta]));
+    let refs = updated(before);
     if (thread === TEMPORARY_ID) {
       let used = meta.size;
       this.temporary.forEach((f: FileResult) => { used += f.meta.size; });
@@ -190,6 +224,8 @@ export class AttachmentStore {
         if (i + 40 < file.pages.length) { await yieldFileWork(); check(); }
       }
       check();
+      // Rebase on the live draft at publication. Do not restore removed files or stale quality flags.
+      if (position) { refs = updated(this.refs(thread)); }
       this.db.write(() => {
         this.db.run('INSERT INTO attachments VALUES(?,?,?,?,?)', [id, space, thread, JSON.stringify(meta), file.thumbnail]);
         this.writeRefs(thread, 'draft', refs);

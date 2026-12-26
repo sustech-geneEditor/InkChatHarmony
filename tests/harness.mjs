@@ -7,6 +7,7 @@ import { stripTypeScriptTypes } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { mediaKit } from './media-stubs.mjs';
+import { inflateRawSync, crc32 } from 'node:zlib';
 import { randomUUID, createHash } from 'node:crypto';
 
 const root = fileURLToPath(new URL('../entry/src/main/ets/', import.meta.url));
@@ -136,6 +137,11 @@ export function runtime(ui = false, v2 = false) {
   state.permission = true;
   const kit = {
     ...mediaKit(state,fs),
+    zlib:{ReturnStatus:{OK:0,STREAM_END:1},CompressFlushMode:{FINISH:4},
+      async createChecksum(){return {crc32:async (n,b)=>crc32(new Uint8Array(b),n)}},
+      async createZip(){return {async inflateInit2(s,bits){if(bits!==-15)throw Error('deflate');return 0},
+        async inflate(s){const out=inflateRawSync(new Uint8Array(s.nextIn),{maxOutputLength:s.availableOut});
+          new Uint8Array(s.nextOut).set(out);s.totalOut=out.length;return 1},async inflateEnd(){return 0}}}},
     commonEventManager:{Support:{COMMON_EVENT_SCREEN_OFF:'off',COMMON_EVENT_SCREEN_LOCKED:'locked'},
       async createSubscriber(){return {}},subscribe(_,cb){state.onScreen=cb},unsubscribe(){state.onScreen=null}},
     power:{isActive:()=>state.bg.active},
@@ -170,7 +176,7 @@ export function runtime(ui = false, v2 = false) {
       if (state.media.poolError) throw new Error('worker not available');
       if (state.media.poolEmpty) return {};
       return fn(...args);
-    }}, canIUse:()=>asset.available!==false, deviceInfo: { sdkApiVersion: 26 },
+    }}, canIUse:()=>asset.available!==false, deviceInfo: { get sdkApiVersion(){return state.media?.api ?? 26} },
     http: {
       RequestMethod: { POST:'POST' },
       createHttp() {
@@ -205,7 +211,7 @@ export function runtime(ui = false, v2 = false) {
     promptAction: { showToast() {} }
   };
   const names = ['MemoryProposals','WebSearch','Chat','CredentialStore','Snapshot','Archive','Transport','MemoryPolicy','MemoryStore',
-    'files/FileSchema','files/FileTypes','files/FileText','files/AttachmentStore','files/MediaCodec','files/FilePicker','files/Workers','files/DocumentReader','files/FileTools','files/FileWire','files/FileEvidence','files/FileSession','files/ReadingPlan','files/ReadingJob','files/Viewer',
+    'files/FileSchema','files/FileTypes','files/FileText','files/AttachmentStore','files/AttachmentManager','files/MediaCodec','files/FilePicker','files/Workers','files/OfficePackage','files/OfficeTable','files/OfficeReader','files/TableQuery','files/DocumentReader','files/FileTools','files/FileWire','files/FileEvidence','files/FileSession','files/ReadingPlan','files/ReadingJob','files/Viewer',
     'tasks/TaskSchema','MemoryDatabase','MemoryLearner','MemoryBook','tools/MemorySession','LocalVectors','MemoryRetriever','MemorySummarizer','MemoryEngine','Formula',
     'agent/AgentTypes','agent/ToolRegistry','agent/ToolCallReader','agent/ToolPolicy','agent/SearchEvidence',
     'tools/WebSearchTool','tasks/TaskTypes','agent/AgentRunner','tasks/TaskJournal','tasks/BackgroundManager',
@@ -230,8 +236,8 @@ export function runtime(ui = false, v2 = false) {
     'FILE_ACTIONS,PetImage,PetRenderer,PetLook,SquidAtlas,liveLook,previewLook,drawCrabTop,PetRail,onRail,snapRail,PetBehavior,MOODS,petMood,moodPalette,TOP_ACTIONS,STORIES,PetTimeline,galleryIds,galleryNames,motionFrame,motionLength,' +
     'PetPhysics,PetController,PetRect,PetPreferences,cleanPreferences,loadPet,savePet,PET_ACTIONS,PET_NAMES,drawPet,drawRail,PET_COLORS,' +
     'pickFiles,fromSelection,cameraPhoto,pastedPhoto,scratchPdf,clearScratch,processPdf,processPicture,packImage,previewPage,previewCount,previewNumber,previewOffset,jumpTarget,FileView,PreviewLine,displaySpans,taskLabel,ReadingPlan,ReadingJob,ReadingBatch,DocumentJobs,planReading,readBatch,readingBody,readingEstimate,readingProgress,readingEvidence,fullReading,' +
-    'FileSession,FileScope,sentScope,refersToFiles,FileCapabilities,FileEvidence,FileMessage,fileDefinitions,parseFileCall,fileCallFits,publicFileTopic,FILE_GUIDE,REGIONS,pictureMessage,chatFiles,regionLabel,' +
-    'AttachmentStore,DocumentReader,FileRef,FileMeta,FileResult,FilePage,FileCard,FilePacket,FilePoint,FileCitation,FileWorkers,TextData,PictureData,PdfData,' +
+    'FileSession,FileScope,sentScope,refersToFiles,fileBodyFits,FileCapabilities,FileEvidence,FileMessage,fileDefinitions,parseFileCall,fileCallFits,publicFileTopic,FILE_GUIDE,REGIONS,pictureMessage,chatFiles,regionLabel,' +
+    'tableQuery,inspectOffice,OfficePackage,columnName,cellAddress,delimitedTable,SheetInfo,AttachmentStore,AttachmentManager,DocumentReader,FileRef,FileMeta,FileResult,FilePage,FileCard,FilePacket,FilePoint,FileCitation,FileWorkers,TextData,PictureData,PdfData,' +
     'fileTitle,fileSize,fileKind,fileName,fileLimit,checkFiles,validateFile,fileLabel,cloneRefs,messageTitle,sameRefs,decodeFile,textPages,lineText,fileSecret,fileKeywords,matchScore,explicitPage,wantsPageImage,pictureSlices,rotatedPhoto,FILE_AUTO_PROMPT,FILE_BLOCK,' +
     'QueueMessage,ChatTask,TaskManager,TaskJournal,ConversationState,MessageQueue,TEMPORARY_ID,bindTasks,ReplyLink,TaskEvents,' +
     'BackgroundManager,NotificationManager,NotificationOptions,quietAt,redactReply,canStoreText,interruptionText,' +

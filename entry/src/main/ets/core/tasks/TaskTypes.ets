@@ -1,7 +1,7 @@
 import type { ReadingPlan } from '../files/ReadingPlan';
 import type { ReadingJob } from '../files/ReadingJob';
 import type { FileSession } from '../files/FileSession';
-import { FileRef, FILE_AUTO_PROMPT } from '../files/FileTypes';
+import { FileCitation, FileCard, FileRef, FILE_AUTO_PROMPT } from '../files/FileTypes';
 import { util } from '@kit.ArkTS';
 import { Settings, Turn, tokenEstimate } from '../Chat';
 import type { AgentRunner } from '../agent/AgentRunner';
@@ -56,6 +56,8 @@ export class QueueMessage {
   id: string = util.generateRandomUUID(true);
   text: string = '';
   files: FileRef[] = [];
+  ignoreFiles: boolean = false;
+  nativePdfs?: string[];
   textOnlyFiles: boolean = false;
   reading?: ReadingPlan;
   thread: string = '';
@@ -103,7 +105,22 @@ export class MemoryPrompt {
   plan?: ChangeSet;
 }
 
+// Never serialized. A decision belongs to one validated search and its live runner.
+export class SearchConsent {
+  query: string;
+  since: number = Date.now();
+  order: number = 0;
+  choice: string = '';
+  resume: (allow: boolean) => void;
+  constructor(query: string, resume: (allow: boolean) => void) {
+    this.query = query;
+    this.resume = resume;
+  }
+}
+
 export class ChatTask {
+  consent?: SearchConsent;
+  searchGrant: string = '';
   item: QueueMessage;
   runner?: AgentRunner;
   turns: Turn[] = [];
@@ -116,6 +133,7 @@ export class ChatTask {
   notice: string = '';
   webStatus: string = '';
   memoryStatus: string = '';
+  fileProgress: string = '';
   searches: string[] = [];
   stopping: string = '';
   waiting?: () => void;
@@ -135,14 +153,24 @@ export class ChatTask {
 
   input(): Turn[] {
     const at = this.item.cutAt;
-    if (at < 0 || this.turns[at]?.role !== 'user') {
-      if (!this.item.text && this.item.files?.length) {
-        return this.turns.slice(0, -1).concat([new Turn('user', FILE_AUTO_PROMPT)]);
+    const permitted = new Set<string>(this.files?.cards.map((c: FileCard): string => c.meta.id) ?? []);
+    const prior: Turn[] = [];
+    for (let i = 0; i < this.turns.length - 1; i++) {
+      const question = this.turns[i];
+      if (question.role !== 'user') { continue; }
+      const answer = this.turns[i + 1];
+      if (answer?.role !== 'assistant' || !answer.successful) { continue; }
+      if (question.fileContext || question.files?.length || answer.fileContext || answer.fileCitations?.length) {
+        // Do not carry a different file's answer into a narrowed selection, even without the original bytes.
+        const ids = answer.fileSources ?? question.files?.map((r: FileRef): string => r.id) ??
+          answer.fileCitations?.map((c: FileCitation): string => c.id) ?? [];
+        if (this.files?.limitedPages || !ids.length || !ids.every((id: string): boolean => permitted.has(id))) { continue; }
       }
-      if (!this.files && !this.job) {
-        return this.turns.filter((turn: Turn): boolean => !turn.fileContext && !turn.files?.length && !turn.fileCitations?.length);
-      }
-      return this.turns;
+      prior.push(question, answer);
+    }
+    const current = this.turns[this.turns.length - 1];
+    if (at < 0 || this.turns[at]?.role !== 'user' || (this.item.ignoreFiles && this.turns[at].fileContext)) {
+      return prior.concat([!this.item.text && this.item.files?.length ? new Turn('user', FILE_AUTO_PROMPT) : current]);
     }
     const previous = this.turns[at + 1];
     const visible = previous?.role === 'assistant' && previous.interrupted === 'cut' ?
@@ -150,7 +178,7 @@ export class ChatTask {
     const prompt = '我在上一轮中途插话。以下引用是未完成的对话，仅供理解本次更正。\n原问题：' +
       JSON.stringify(this.turns[at].content || FILE_AUTO_PROMPT) + '\n已显示的部分回答（未完成）：' + JSON.stringify(visible) +
       '\n本次插话：' + (this.item.text || FILE_AUTO_PROMPT);
-    return this.turns.slice(0, -1).concat([new Turn('user', prompt)]);
+    return prior.concat([new Turn('user', prompt)]);
   }
 }
 
@@ -162,6 +190,8 @@ export class ReplyLink {
 }
 
 export class ConversationState {
+  ignoreFiles: boolean = false;
+  temporarySearch: boolean = false;
   id: string;
   draft: string = '';
   files: FileRef[] = [];
@@ -214,9 +244,14 @@ export function taskLabel(stage: string): string {
     case 'photo': return '查看图片';
     case 'scan': return '识别文字';
     case 'document': return '阅读文档';
+    case 'paging': return '正在翻页';
+    case 'importFile': return '导入附件';
     case 'folder': return '查找附件';
     case 'code': return '阅读代码';
     case 'files': return '整理附件';
+    case 'table': return '核对表格';
+    case 'consent': return '等待联网确认';
+    case 'granted': return '等待继续';
     case 'web': return '联网中';
     case 'history': return '查找历史';
     case 'read': return '查阅记忆';

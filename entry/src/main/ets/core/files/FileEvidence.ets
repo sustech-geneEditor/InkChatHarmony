@@ -2,6 +2,7 @@ import { FormulaPiece, formulaPieces } from '../Formula';
 import { FilePoint, FileCitation } from './FileTypes';
 
 export function regionLabel(area: string): string {
+  if (/^tile_[1-8]$/.test(area)) { return '长图第 ' + area.slice(5) + ' 段'; }
   switch (area) {
     case 'left': return '左侧';
     case 'right': return '右侧';
@@ -20,16 +21,16 @@ export function regionLabel(area: string): string {
 export class FileEvidence {
   points: FilePoint[] = [];
 
-  add(id: string, page: number, first: number, last: number, area: string): string {
+  add(id: string, page: number, first: number, last: number, area: string, label: string = ''): string {
     const n = this.points.findIndex((p: FilePoint): boolean => p.id === id && p.page === page &&
-      p.first === first && p.last === last && p.region === area);
+      p.first === first && p.last === last && p.region === area && (!label || p.label === label));
     if (n >= 0) { return '[F' + (n + 1) + ']'; }
-    this.append(id, page, first, last, area);
+    this.append(id, page, first, last, area, label);
     return '[F' + this.points.length + ']';
   }
 
   // Reading plans already have stable, unique sequence numbers, even if a page spans two batches.
-  append(id: string, page: number, first: number, last: number, area: string): void {
+  append(id: string, page: number, first: number, last: number, area: string, label: string = ''): void {
     const point = new FilePoint();
     point.id = id;
     point.page = page;
@@ -38,6 +39,7 @@ export class FileEvidence {
     point.region = area;
     point.label = page > 0 ? '第 ' + page + ' 页' : (first > 0 ?
       '第 ' + first + (last > first ? '–' + last : '') + ' 行' : regionLabel(area));
+    if (label) { point.label = label; }
     this.points.push(point);
   }
 

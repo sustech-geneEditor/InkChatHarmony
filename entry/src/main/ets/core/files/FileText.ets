@@ -1,8 +1,31 @@
 import { util } from '@kit.ArkTS';
-import { FileMeta, FilePage, TEXT_BLOCK } from './FileTypes';
+import { FileMeta, FilePage, FileResult, TEXT_BLOCK } from './FileTypes';
 
 export function fileSecret(text: string): boolean {
   return /-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----|(?:api[_ -]?key|api[_ -]?secret|access[_ -]?token|password|密钥|密码|口令)["']?\s*[:=：]\s*["']?[a-zA-Z0-9_./+=~-]{8,}|\bsk-[a-zA-Z0-9_-]{16,}|\bBearer\s+[a-z0-9._~-]{12,}/i.test(text);
+}
+
+// Keep only an overlap, not a second complete copy of a decoded book. Inspect the
+// raw bytes too when a credential has a plain ASCII representation (e.g. metadata).
+export function containsCredential(file: FileResult, key: string): boolean {
+  if (!key || file.meta.name.includes(key) || fileSecret(file.meta.name) ||
+    file.meta.outline?.some((s: string): boolean => s.includes(key) || fileSecret(s))) { return true; }
+  let tail = '';
+  for (const page of file.pages) {
+    const window = tail + page.text;
+    if (window.includes(key)) { return true; }
+    tail = key.length > 1 ? window.slice(1 - key.length) : '';
+  }
+  if (key.length < 8 || !/^[\x20-\x7e]+$/.test(key)) { return false; }
+  const bytes = file.bytes;
+  const end = bytes.length - key.length;
+  for (let at = bytes.indexOf(key.charCodeAt(0)); at >= 0 && at <= end; at = bytes.indexOf(key.charCodeAt(0), at + 1)) {
+    if (bytes[at + key.length - 1] !== key.charCodeAt(key.length - 1)) { continue; }
+    let i = 1;
+    while (i < key.length && bytes[at + i] === key.charCodeAt(i)) { i++; }
+    if (i === key.length) { return true; }
+  }
+  return false;
 }
 
 export function decodeFile(bytes: Uint8Array, meta: FileMeta): string {
@@ -107,6 +130,38 @@ export function explicitPage(question: string, pdf: boolean): number {
     }
   }
   return sum + part;
+}
+
+export class PageSpan {
+  first: number;
+  last: number;
+  constructor(first: number, last: number) {
+    this.first = first;
+    this.last = last;
+  }
+}
+
+// Parse page ranges separately from bare numbers, figure numbers and cell addresses.
+// Keep intervals compact even for very long books.
+export function requestedPages(question: string): PageSpan[] {
+  const result: PageSpan[] = [];
+  const zh = /第\s*[零〇一二两三四五六七八九十百千\d]{1,9}(?:\s*页?\s*(?:至|到|[-–—~～、，,和与])\s*第?\s*[零〇一二两三四五六七八九十百千\d]{1,9})*\s*页/g;
+  const en = /\b(?:pages?\s*|pp?(?:\.\s*|\s+))\d{1,6}(?:\s*(?:to|[-–—~,])\s*\d{1,6})*\b/gi;
+  const matches: string[] = question.match(zh) ?? [];
+  for (const part of question.match(en) ?? []) { matches.push(part); }
+  for (const match of matches) {
+    const expression = match.replace(/\b(?:pages?|pp?\.?)\s*/i, '').replace(/[第页\s]/g, '');
+    for (const part of expression.split(/[、，,和与]/)) {
+      const bounds = part.split(/至|到|[-–—~～]|to/i);
+      const first = explicitPage('第' + bounds[0] + '页', true);
+      const last = bounds.length > 1 ? explicitPage('第' + bounds[1] + '页', true) : first;
+      if (bounds.length > 2 || last < first || first < 1 || last > 10000 || result.length >= 32) {
+        return [new PageSpan(0, 0)];
+      }
+      result.push(new PageSpan(first, last));
+    }
+  }
+  return result;
 }
 
 export function wantsPageImage(question: string): boolean {

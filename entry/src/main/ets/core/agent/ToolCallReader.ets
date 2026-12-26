@@ -14,6 +14,33 @@ export interface AgentPacket extends AgentOutput {
   delta?: string;
 }
 
+interface ChatInvocation {
+  name?: string;
+  arguments?: string;
+}
+
+interface ChatToolFragment {
+  index?: number;
+  id?: string;
+  type?: string;
+  function?: ChatInvocation;
+}
+
+interface ChatFragment {
+  tool_calls?: ChatToolFragment[];
+}
+
+interface ChatChoice {
+  index?: number;
+  delta?: ChatFragment;
+  message?: ChatFragment;
+  finish_reason?: string;
+}
+
+interface ChatPacket {
+  choices?: ChatChoice[];
+}
+
 class FunctionParts {
   id: string = '';
   args: string = '';
@@ -27,6 +54,11 @@ export class ToolCallReader {
   private parts: Map<number, FunctionParts> = new Map<number, FunctionParts>();
   private finalItems?: AgentItem[];
   private commentary: Set<number> = new Set<number>();
+  chat: boolean = false;
+  private chatId: string = '';
+  private chatName: string = '';
+  private chatArgs: string = '';
+  private chatDone: boolean = false;
   invalid: boolean = false;
   pending: boolean = false;
   call?: AgentItem;
@@ -75,7 +107,40 @@ export class ToolCallReader {
     return this.pending || this.commentary.has(index);
   }
 
+  private acceptChat(data: ChatPacket): void {
+    const choices = data.choices;
+    if (!choices?.length) { return; }
+    const choice = choices[0];
+    const fragments = (choice.delta ?? choice.message)?.tool_calls;
+    if (choices.length !== 1 || (choice.index ?? 0) !== 0 || this.chatDone) { this.invalid = true; return; }
+    if (fragments?.length) {
+      this.pending = true;
+      const part = fragments[0];
+      if (!Array.isArray(fragments) || fragments.length !== 1 || (part.index ?? 0) !== 0 ||
+        (part.type && part.type !== 'function') || (part.id && this.chatId && part.id !== this.chatId) ||
+        (part.function?.name && this.chatName && part.function.name !== this.chatName) ||
+        typeof (part.function?.arguments ?? '') !== 'string') {
+        this.invalid = true;
+        return;
+      }
+      this.chatId = part.id || this.chatId;
+      this.chatName = part.function?.name || this.chatName;
+      this.chatArgs += part.function?.arguments ?? '';
+      if (this.chatArgs.length > 8192) { this.invalid = true; return; }
+    }
+    if (choice.finish_reason === 'tool_calls') {
+      if (!this.pending || !this.chatId || !this.chatName) { this.invalid = true; return; }
+      this.chatDone = true;
+      const call: AgentItem = { type: 'function_call', call_id: this.chatId, name: this.chatName, arguments: this.chatArgs };
+      this.record(0, call, true);
+    }
+  }
+
   accept(data: AgentPacket): void {
+    if (this.chat && !this.invalid) {
+      this.acceptChat(data as ChatPacket);
+      return;
+    }
     if (this.invalid) {
       return;
     }

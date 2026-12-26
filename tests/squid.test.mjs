@@ -19,9 +19,9 @@ const pixelKey=img=>Buffer.from(img.cells).toString('base64');
 const atlas=new SquidAtlas(bytes);
 
 test('squid atlas includes every visible label and matches the timeline, no fallback frames',()=>{
-  assert.equal(galleryIds('squid').length,128);
-  assert.equal(new Set(galleryNames('squid')).size,128);
-  assert.equal(new Set(galleryIds('squid')).size,128);
+  assert.equal(galleryIds('squid').length,132);
+  assert.equal(new Set(galleryNames('squid')).size,132);
+  assert.equal(new Set(galleryIds('squid')).size,132);
   assert(galleryNames('squid').every(s=>s.trim().length>0));
   for(const id of galleryIds('squid')){
     assert(atlas.has(id),id);
@@ -35,7 +35,7 @@ test('all clips and prop layers unpack within the declared palette and grid',()=
     assert(cells.every(i=>i<atlas.colors.length));
   }
 });
-test('128 squid actions contain real motion, not duplicate clips, recolors or copies mirrored horizontally',()=>{
+test('132 squid actions contain real motion, not duplicate clips, recolors or copies mirrored horizontally',()=>{
   const seen=new Set();
   for(const id of galleryIds('squid')){
     const keys=new Set(), mirrors=new Set();
@@ -54,7 +54,7 @@ test('128 squid actions contain real motion, not duplicate clips, recolors or co
 test('original sixty crab ids remain intact, twelve grip motions appended',()=>{
   assert.deepEqual(galleryIds('crab').slice(0,60),app.PET_ACTIONS);
   assert.deepEqual(galleryIds('crab').slice(60,72),TOP_ACTIONS);
-  assert.equal(new Set(galleryNames('crab')).size,80);
+  assert.equal(new Set(galleryNames('crab')).size,84);
   for(const id of TOP_ACTIONS){
     const set=new Set();
     for(let i=0;i<10;i++)set.add(pixelKey(paint('crab',id,i)));
@@ -476,8 +476,8 @@ for(const dock of ['floor','left','right','top','placed']){
     assert.equal(JSON.stringify(panel.prefs),previous);
     panel.choose('crab');
     assert(!panel.webActive());assert.equal(panel.preview,0);
-    assert.equal(panel.count(),80);assert.equal(panel.prefs.dock,dock);
-    panel.choose('squid');assert.equal(panel.count(),128);
+    assert.equal(panel.count(),84);assert.equal(panel.prefs.dock,dock);
+    panel.choose('squid');assert.equal(panel.count(),132);
     assert.equal(JSON.stringify(panel.prefs),previous);
   });
 }

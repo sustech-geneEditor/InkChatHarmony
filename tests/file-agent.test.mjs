@@ -32,7 +32,7 @@ test('reject invalid JSON and very large arguments',()=>{
   assert.equal(f.parseFileCall('list_files','{',true),undefined);assert.equal(f.parseFileCall('list_files',' '.repeat(1200)+'{}',true),undefined);
 });
 test('no visual functions are offered in OCR mode',()=>{
-  assert.equal(f.fileDefinitions(false).length,5);assert.equal(f.parseFileCall('view_image',JSON.stringify(fields.view_image),false),undefined);
+  assert.equal(f.fileDefinitions(false).length,10);assert.equal(f.parseFileCall('view_image',JSON.stringify(fields.view_image),false),undefined);
 });
 for(const q of ['FPGA 技术规范','神经网络 量化 论文','Transformer architecture','Python API','RISC-V IEEE 2025']){
   test('public technical search '+q,()=>assert(f.publicFileTopic(q,['demo.pdf'])));
@@ -43,10 +43,11 @@ for(const q of ['客户 Python 模型','财报原件','FPGA client 123','身份�
   test('block file-derived web disclosure '+q,()=>assert.equal(f.publicFileTopic(q,['秘密配方.pdf']),false));
 }
 test('real web tool never receives document data, file handles, user context or images',async t=>{
-  const {x,add,send,call,reply}=await setup(t,{web:true});
+  const {p,last,x,add,send,call,reply}=await setup(t,{web:true});
   await add('notes.txt','DO_NOT_LEAK in this chapter on FPGA architectures');
   const req=await send('上网查公开技术标准');assert(req.payload.tools.some(d=>d.name==='search_web'));
-  const web=await call('search_web',{query:'FPGA 技术规范'});assert.equal(web.payload.tools[0].type,'web_search');
+  await call('search_web',{query:'FPGA 技术规范'});assert.equal(x.requests.length,1);assert.equal(p.searchAsk,'FPGA 技术规范');
+  p.consentChoice('once');await settle();const web=last();assert.equal(web.payload.tools[0].type,'web_search');
   assert.match(JSON.stringify(web.payload),/FPGA/);assert.doesNotMatch(JSON.stringify(web.payload),/notes\.txt|DO_NOT_LEAK|上网查公开|附件|input_image/);
   await deliver(web,'{}',500);assert.equal(x.requests.length,3);await reply('无法核实');
 });
@@ -62,7 +63,7 @@ test('declining web on a file turn still offers authorized local tools',async t=
 });
 test('temporary file tool session has no automatic research or memory access',async t=>{
   const {add,p,send}=await setup(t,{memory:true,web:true});p.startTemporary();await add('temp.txt');
-  const req=await send('请总结');assert.deepEqual(req.payload.tools.map(d=>d.name),Object.keys(fields));
+  const req=await send('请总结');assert.deepEqual(req.payload.tools.map(d=>d.name),['list_files','get_file_info','search_file','read_file']);
 });
 test('a file tool response is followed by the actual requested page image',async t=>{
   const {x,add,p,send,call,reply}=await setup(t);
@@ -86,7 +87,8 @@ test('no permission to upload an OCR-only photo via a later tool call',async t=>
 });
 test('image region evidence is bound to the requested crop',async t=>{
   const {add,send,call,reply,p}=await setup(t);await add('pic.png');await send();
-  const req=await call('view_image',{id:'A1',region:'bottom_right'});assert.match(lastText(req)[0].text,/bottom_right/);
+  const req=await call('view_image',{id:'A1',region:'bottom_right'});assert.match(req.payload.input.at(-2).output,/bottom_right/);
+  assert.doesNotMatch(lastText(req)[0].text,/bottom_right/);
   await reply('注意右下角 [F2]。');assert.equal(p.turns[1].fileCitations[0].region,'bottom_right');
   p.openFileCitation(p.turns[1].fileCitations[0]);await settle();assert.equal(p.panel,'preview');assert.equal(p.previewPoint.region,'bottom_right');
 });
@@ -148,10 +150,10 @@ test('late file result after stop never launches another network round',async t=
   await deliver(last(),responseCall('view_image',{id:'A1',region:'left'}));
   m.stop(p.current);release();await settle();assert.equal(x.requests.length,1);assert.equal(m.running(),0);
 });
-test('attachment tool budget ends at five invocations and a final answer',async t=>{
+test('attachment tool budget ends at twelve invocations and a final answer',async t=>{
   const {add,send,call,x,last,reply}=await setup(t);await add('file.txt');await send();
-  for(let i=0;i<5;i++)await call('get_file_info',{id:'A1'},'call'+i);
-  assert(!last().payload.tools);assert.equal(x.requests.length,6);await reply('答复');
+  for(let i=0;i<12;i++)await call('get_file_info',{id:'A1'},'call'+i);
+  assert(!last().payload.tools);assert.equal(x.requests.length,13);await reply('答复');
 });
 test('attempting an unauthorized memory write on a document is blocked locally',async t=>{
   const {add,send,call,x,p,db}=await setup(t,{memory:true});await add('x.txt','我喜欢深蓝色');
@@ -174,7 +176,7 @@ test('explicit file note request requires manual preview and acceptance',async t
 });
 for(const code of [400,415,422])test('image rejection '+code+' pauses automatic reuse, manual OCR consent costs only one new request',async t=>{
   const {add,send,p,x,m,approve}=await setup(t);await add('a.jpg');const first=await send();
-  await deliver(first,'{}',code);assert.equal(x.requests.length,1);assert.match(p.notice,/未自动重发/);
+  await deliver(first,'{"error":{"code":"image_input_not_supported"}}',code);assert.equal(x.requests.length,1);assert.match(p.notice,/未自动重发/);
   assert.equal(m.capabilities.imageState(p.config),'rejected');
   await send('这张图片呢');assert.equal(x.requests.length,1);assert.match(x.dialogs.at(-1).title,/识别/);
   const next=await approve();assert.equal(x.requests.length,2);assert(!JSON.stringify(next.payload).includes('input_image'));

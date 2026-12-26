@@ -9,6 +9,7 @@ export struct Composer {
   @Prop haptics: boolean = true;
   @Prop count: number = 0;
   @Prop busy: boolean = false;
+  @Prop pending: boolean = false;
   onAddFiles: () => void = () => {};
   onDraft: (value: string) => void = () => {};
   onSend: (interrupt: boolean) => void = () => {};
@@ -19,7 +20,7 @@ export struct Composer {
   }
 
   private action(): void {
-    if (this.busy && this.hasContent()) { return; }
+    if ((this.busy || this.pending) && this.hasContent()) { return; }
     if (!this.hasContent() && !this.writing) {
       return;
     }
@@ -33,12 +34,12 @@ export struct Composer {
 
   build() {
     Column({ space: 6 }) {
-      if (this.writing && this.hasContent() && !this.busy) {
+      if (this.writing && this.hasContent()) {
         Row({ space: 6 }) {
           Text('发送将加入队列').fontSize(12).fontColor($r('app.color.secondary')).layoutWeight(1)
           Button('停止').height(36).fontSize(13).fontColor($r('app.color.secondary')).backgroundColor(Color.Transparent)
             .onClick(() => { pulse(this.haptics); this.onStop(); })
-          if (this.canInterrupt) {
+          if (this.canInterrupt && !this.pending && !this.busy) {
             Button('立即插话').height(36).fontSize(13).fontColor($r('app.color.source'))
               .backgroundColor($r('app.color.surface')).onClick(() => { pulse(this.haptics); this.onSend(true); })
           }
@@ -61,7 +62,7 @@ export struct Composer {
         Button({ type: ButtonType.Normal, stateEffect: false }) {
           Stack({ alignContent: Alignment.Center }) {
             Row().width(40).height(40).borderRadius(20)
-              .backgroundColor(this.writing || this.hasContent() ? $r('app.color.ink') : $r('app.color.send_disabled'))
+              .backgroundColor(!this.pending && (this.writing || this.hasContent()) ? $r('app.color.ink') : $r('app.color.send_disabled'))
             Image($r('app.media.send')).width(24).height(24).objectFit(ImageFit.Contain)
               .fillColor($r('app.color.launch_background'))
               .opacity(this.writing && !this.hasContent() ? 0 : 1)
@@ -73,7 +74,7 @@ export struct Composer {
               .animation({ duration: 150, curve: Curve.EaseOut })
           }.width(44).height(44)
         }.padding(0).width(44).height(44).borderRadius(22).backgroundColor(Color.Transparent)
-          .enabled((this.writing || this.hasContent()) && (!this.busy || !this.hasContent()))
+          .enabled(!this.pending && (this.writing || this.hasContent()) && (!this.busy || !this.hasContent()))
           .accessibilityText(this.writing ? (this.hasContent() ? '排队发送' : '停止生成') : '发送')
           .onClick(() => this.action())
       }.width('100%').alignItems(VerticalAlign.Bottom).padding(6).borderRadius(28).backgroundColor($r('app.color.surface'))

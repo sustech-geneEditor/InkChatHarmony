@@ -14,7 +14,7 @@ assert.equal(profile.modules[0].name, mod.name);
 assert.equal(mod.mainElement, mod.abilities[0].name);
 assert.deepEqual(mod.requestPermissions.map(p=>p.name).sort(), ['ohos.permission.INTERNET','ohos.permission.VIBRATE']);
 assert.equal(app.versionName,'3.3.0');
-assert.equal(app.versionCode,3030000);
+assert.equal(app.versionCode,3030001);
 for (const p of ['oh-package.json5','entry/oh-package.json5']) assert.equal(json(p).version,app.versionName);
 assert(exists(main+'resources/rawfile/mozi.bin'));
 assert(exists(main + mod.abilities[0].srcEntry));

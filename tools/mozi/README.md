@@ -15,7 +15,7 @@ python tests/preview-mozi.py
 | --- | --- |
 | [art.py](art.py) | 56 × 56 画布、基础调色板、身体、眼睛、鳍、触手和两段小剧场 |
 | [rails.py](rails.py) | 抓墙、顶边、信封、任务道具、笔记本浏览器和人物合成 |
-| [attachments.py](attachments.py) | 照片、扫描、翻页、文件夹、代码编辑器、整理与阅读结果 |
+| [attachments.py](attachments.py) | 导入、照片、扫描、阅读、翻页、查找、代码编辑器、统计、整理、授权和阅读结果 |
 | [poses.py](poses.py) | 逐帧动作与辅助图层 |
 | [scenes.py](scenes.py) | 7 段小剧场 |
 | [build.py](build.py) | 读取应用中的动作 ID 和帧数，检查、去重并编码 |
@@ -26,7 +26,7 @@ python tests/preview-mozi.py
 
 ## 附件动作
 
-[工作台预览](../../docs/mozi-files.gif)使用合成的照片、代码和纸张图案。墨鱼每个动作提供站立、侧墙、顶边三组 12 帧原画，右侧由侧墙画面镜像得到。阅读结果的图章在触手之后绘制，贴墙时保持竖直。螃蟹的 8 组动作在 [PetSprites.ets](../../entry/src/main/ets/core/pet/PetSprites.ets) 中绘制。两只桌宠均沿用独立的信封像素命中区域。
+[工作台预览](../../docs/mozi-files.gif)使用合成的照片、代码和纸张图案。墨鱼每个动作提供站立、侧墙、顶边三组 12 帧原画，右侧由侧墙画面镜像得到。阅读结果的图章在触手之后绘制，贴墙时保持竖直。螃蟹的 12 组附件动作在 [PetSprites.ets](../../entry/src/main/ets/core/pet/PetSprites.ets) 中绘制。两只桌宠均沿用独立的信封像素命中区域。
 
 ## 图集格式
 

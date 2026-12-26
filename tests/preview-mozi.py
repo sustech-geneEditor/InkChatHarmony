@@ -123,7 +123,7 @@ def theatre():
 def files():
     frames=[]
     for k in range(12):
-        c=Image.new('RGB',(1128,1152),PAPER)
+        c=Image.new('RGB',(1128,176+122*len(DATA['files'])),PAPER)
         d=ImageDraw.Draw(c)
         d.text((30,20),'墨仔的附件工作台',font=font(31),fill=INK)
         d.text((1097,42),'墨聊  3.3',font=font(18),fill=MUTED,anchor='rm')

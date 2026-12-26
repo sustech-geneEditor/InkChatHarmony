@@ -1,6 +1,6 @@
-import { FileCard, FileRef, FilePoint, fileLabel, fileTitle, fileIssue } from '../core/files/FileTypes';
+import { SheetInfo, FilePage, FileCard, FileRef, FilePoint, fileLabel, fileTitle, fileIssue } from '../core/files/FileTypes';
 import { DocumentReader } from '../core/files/DocumentReader';
-import { previewPage, previewNumber, previewOffset, jumpTarget, FileView, PreviewLine } from '../core/files/Viewer';
+import { previewPage, previewNumber, previewOffset, previewCount, jumpTarget, FileView, PreviewLine, PreviewCell } from '../core/files/Viewer';
 
 @Component
 export struct FileStrip {
@@ -9,6 +9,17 @@ export struct FileStrip {
   @Prop disabled: boolean = false;
   thumbnail: (id: string) => string = () => '';
   onPreview: (ref: FileRef) => void = () => {};
+  private caption(card: FileCard): string {
+    if (card.ref.focus) {
+      const unit = card.meta.kind === 'pdf' ? '页' : (card.meta.kind === 'word' ? '段' :
+        (card.meta.kind === 'slides' ? '张幻灯片' : (card.meta.kind === 'sheet' ? '条数据' : '行')));
+      return '第 ' + card.ref.focus + ' ' + unit + (card.ref.ocr ? ' · 仅文字' : '');
+    }
+    if (card.nativePdf) { return '整份 PDF 将发送给当前模型'; }
+    return card.meta.previewIssue || (card.ref.ocr ? '仅文字' : (card.ref.detail ? '高清' : fileLabel(card.meta)));
+  }
+
+  onRetry: (id: string, replace: boolean) => void = () => {};
   onRemove: (id: string) => void = () => {};
 
   build() {
@@ -16,26 +27,48 @@ export struct FileStrip {
       ForEach(this.cards, (card: FileCard) => {
         ListItem() {
           Row({ space: 4 }) {
+            if (card.status !== 'ready') {
+              if (card.status === 'failed' || card.status === 'password') {
+                Column({ space: 2 }) {
+                  Text(card.meta.name).fontSize(13).fontColor($r('app.color.ink')).maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  Text(card.error || '等待解锁').fontSize(11).fontColor($r('app.color.warning')).maxLines(2)
+                }.alignItems(HorizontalAlign.Start).width(130)
+                Button(card.status === 'password' ? '解锁' : '重试').fontSize(13).height(44).padding(5)
+                  .fontColor($r('app.color.source')).backgroundColor(Color.Transparent)
+                  .onClick(() => this.onRetry(card.meta.id, false))
+                Button('重选').fontSize(13).height(44).padding(5).fontColor($r('app.color.source'))
+                  .backgroundColor(Color.Transparent).onClick(() => this.onRetry(card.meta.id, true))
+              } else {
+                LoadingProgress().height(22).width(22).color($r('app.color.source'))
+                Column({ space: 3 }) {
+                  Text(card.meta.name).fontSize(13).fontColor($r('app.color.ink')).maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  Text(card.status === 'inspecting' ? '正在读取…' : '正在导入…').fontSize(12).fontColor($r('app.color.secondary'))
+                }.alignItems(HorizontalAlign.Start).width(114)
+              }
+            } else {
             Row({ space: 9 }) {
-              if (card.meta.kind === 'image') {
+              if (card.meta.kind === 'image' && !card.meta.previewIssue) {
                 Image(this.thumbnail(card.meta.id)).width(48).height(48).objectFit(ImageFit.Cover).borderRadius(10)
                   .accessibilityText('预览图片')
               } else {
-                Text(card.meta.kind === 'code' ? '</>' : (card.meta.kind === 'pdf' ? 'PDF' : 'TXT'))
+                Text(card.meta.kind === 'code' ? '</>' : fileTitle(card.meta.kind))
                   .fontSize(13).fontWeight(FontWeight.Bold).fontColor(card.meta.kind === 'pdf' ?
                     $r('app.color.warning') : $r('app.color.source')).width(44).height(48)
                   .backgroundColor($r('app.color.launch_background')).borderRadius(10).textAlign(TextAlign.Center)
               }
-              if (card.meta.kind !== 'image' || card.ref.detail || card.ref.ocr) {
+              if (card.meta.kind !== 'image' || card.ref.detail || card.ref.ocr || card.meta.previewIssue) {
                 Column({ space: 4 }) {
                   Text(card.meta.name).fontColor($r('app.color.ink')).fontSize(14).fontWeight(FontWeight.Medium)
                     .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).width(120)
-                  Text(card.ref.ocr ? '仅文字' : (card.ref.detail ? '高清' : fileLabel(card.meta)))
-                    .fontSize(11).fontColor($r('app.color.secondary')).maxLines(1)
-                    .textOverflow({ overflow: TextOverflow.Ellipsis }).width(120)
+                  Text(this.caption(card))
+                    .fontSize(11).fontColor(card.nativePdf ? $r('app.color.warning') : $r('app.color.secondary')).maxLines(2)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis }).width(card.nativePdf ? 148 : 120)
                 }.alignItems(HorizontalAlign.Start)
               }
             }.onClick(() => this.onPreview(card.ref)).accessibilityText('预览 ' + card.meta.name)
+            }
             if (this.removable) {
               Button('×', { type: ButtonType.Circle }).width(36).height(36).padding(0).fontSize(20)
                 .backgroundColor(Color.Transparent).fontColor($r('app.color.secondary'))
@@ -44,7 +77,7 @@ export struct FileStrip {
           }.height(64).borderRadius(17).padding({ left: 8, right: this.removable ? 2 : 8 })
             .backgroundColor($r('app.color.surface')).enabled(!this.disabled)
         }
-      }, (c: FileCard, index: number): string => c.meta.id + '/' + index + '/' + c.ref.detail + '/' + c.ref.ocr)
+      }, (c: FileCard, index: number): string => c.meta.id + '/' + index + '/' + c.status + c.error + JSON.stringify(c.ref) + c.nativePdf)
     }.height(66).width('100%').listDirection(Axis.Horizontal).scrollBar(BarState.Off)
   }
 }
@@ -52,6 +85,10 @@ export struct FileStrip {
 @Component
 export struct AttachmentSheet {
   @Prop prior: FileCard[] = [];
+  @Prop choosing: boolean = false;
+  @Prop fileWeb: boolean = false;
+  onRevoke: () => void = () => {};
+  onSettings: () => void = () => {};
   @Prop temporary: boolean = false;
   @Prop showPasteError: boolean = false;
   onChoose: (action: string) => void = () => {};
@@ -70,48 +107,61 @@ export struct AttachmentSheet {
   build() {
     Stack({ alignContent: Alignment.Bottom }) {
       Row().width('100%').height('100%').backgroundColor('#66000000').onClick(() => this.onClose())
-      Column({ space: 14 }) {
-        Row() {
-          Text('添加附件').fontSize(21).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
-          Blank()
-          Button('关闭').fontSize(14).fontColor($r('app.color.secondary')).backgroundColor(Color.Transparent)
-            .onClick(() => this.onClose())
-        }.width('100%')
-        Row({ space: 10 }) {
-          this.Choice($r('app.media.camera'), '拍照', 'camera')
-          this.Choice($r('app.media.photos'), '相册', 'album')
-          this.Choice($r('app.media.folder'), '文件', 'document')
-        }.width('100%')
-        Row({ space: 8 }) {
-          Text(this.showPasteError ? '未获粘贴授权，请再试一次' : '从剪贴板添加截图').fontSize(14)
-            .fontColor($r('app.color.secondary')).layoutWeight(1)
-          PasteButton({ icon: PasteIconStyle.LINES, text: PasteDescription.PASTE, buttonType: ButtonType.Capsule })
-            .onClick((event: ClickEvent, result: PasteButtonOnClickResult) => {
-              if (result === PasteButtonOnClickResult.SUCCESS) { this.onChoose('paste'); }
-              else { this.showPasteError = true; }
-            })
-        }.width('100%').height(48)
-        if (this.prior.length) {
-          Text('本对话附件').fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink')).width('100%')
-          List({ space: 8 }) {
-            ForEach(this.prior, (card: FileCard) => {
-              ListItem() {
-                Row({ space: 12 }) {
-                  Text(fileTitle(card.meta.kind)).fontSize(13).fontColor($r('app.color.source'))
-                  Text(card.meta.name).layoutWeight(1).fontSize(15).fontColor($r('app.color.ink')).maxLines(1)
-                    .textOverflow({ overflow: TextOverflow.Ellipsis })
-                  Text('添加').fontSize(14).fontColor($r('app.color.source'))
-                }.width('100%').height(48).padding({ left: 12, right: 12 }).borderRadius(14)
-                  .backgroundColor($r('app.color.surface')).onClick(() => this.onReuse(card.ref))
-              }
-            }, (card: FileCard): string => card.meta.id)
-          }.width('100%').height(Math.min(this.prior.length * 56, 168))
-        }
-        Text('支持图片、PDF、文本和代码。PDF 原件留在手机上，发送时会将相关内容交给当前模型。' +
-          (this.temporary ? '临时聊天结束后清除附件。' : ''))
-          .fontSize(13).lineHeight(20).fontColor($r('app.color.secondary')).width('100%')
-      }.width('100%').padding({ left: 20, right: 20, top: 14, bottom: 26 }).backgroundColor($r('app.color.launch_background'))
-        .borderRadius({ topLeft: 26, topRight: 26 })
+      Scroll() {
+        Column({ space: 14 }) {
+          Row() {
+            Text(this.choosing ? '你想问哪份资料？' : '添加附件').fontSize(21).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
+            Blank()
+            if (!this.choosing) {
+              Button('模型能力').fontSize(14).fontColor($r('app.color.source')).backgroundColor(Color.Transparent)
+                .onClick(() => this.onSettings())
+            }
+            Button('关闭').fontSize(14).fontColor($r('app.color.secondary')).backgroundColor(Color.Transparent)
+              .onClick(() => this.onClose())
+          }.width('100%')
+          if (!this.choosing) {
+          Row({ space: 10 }) {
+            this.Choice($r('app.media.camera'), '拍照', 'camera')
+            this.Choice($r('app.media.photos'), '相册', 'album')
+            this.Choice($r('app.media.folder'), '文件', 'document')
+          }.width('100%')
+          Row({ space: 8 }) {
+            Text(this.showPasteError ? '未获粘贴授权，请再试一次' : '从剪贴板添加截图').fontSize(14)
+              .fontColor($r('app.color.secondary')).layoutWeight(1)
+            PasteButton({ icon: PasteIconStyle.LINES, text: PasteDescription.PASTE, buttonType: ButtonType.Capsule })
+              .onClick((event: ClickEvent, result: PasteButtonOnClickResult) => {
+                if (result === PasteButtonOnClickResult.SUCCESS) { this.onChoose('paste'); }
+                else { this.showPasteError = true; }
+              })
+          }.width('100%').height(48)
+          }
+          if (this.prior.length) {
+            Text(this.choosing ? '选中后回到草稿，确认后再发送' : '本对话附件').fontSize(15).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink')).width('100%')
+            List({ space: 8 }) {
+              ForEach(this.prior, (card: FileCard) => {
+                ListItem() {
+                  Row({ space: 12 }) {
+                    Text(fileTitle(card.meta.kind)).fontSize(13).fontColor($r('app.color.source'))
+                    Text(card.meta.name).layoutWeight(1).fontSize(15).fontColor($r('app.color.ink')).maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    Text(this.choosing ? '选择' : '添加').fontSize(14).fontColor($r('app.color.source'))
+                  }.width('100%').height(48).padding({ left: 12, right: 12 }).borderRadius(14)
+                    .backgroundColor($r('app.color.surface')).onClick(() => this.onReuse(card.ref))
+                }
+              }, (card: FileCard): string => card.meta.id)
+            }.width('100%').height(Math.min(this.prior.length * 56, 168))
+              .nestedScroll({ scrollForward: NestedScrollMode.SELF_FIRST, scrollBackward: NestedScrollMode.SELF_FIRST })
+          }
+          if (this.fileWeb && !this.choosing) {
+            Button('本聊天已允许查公开资料 · 撤销').fontSize(14).fontColor($r('app.color.source'))
+              .backgroundColor(Color.Transparent).onClick(() => this.onRevoke())
+          }
+          Text('支持图片、PDF、Word、PPT、Excel、文本和代码。默认发送相关内容，整份发送会在卡片中注明。' +
+            (this.temporary ? '临时聊天结束后清除附件。' : ''))
+            .fontSize(13).lineHeight(20).fontColor($r('app.color.secondary')).width('100%')
+        }.width('100%').padding({ left: 20, right: 20, top: 14, bottom: 26 })
+      }.width('100%').constraintSize({ maxHeight: '90%' }).backgroundColor($r('app.color.launch_background'))
+        .borderRadius({ topLeft: 26, topRight: 26 }).clip(true)
     }.height('100%').width('100%')
   }
 }
@@ -161,7 +211,10 @@ export struct FilePreview {
   private frameWidth: number = 0;
   private frameHeight: number = 0;
   private ratio: number = 1;
+  @State private query: string = '';
+  @State private at: number = 1;
   private sequence: number = 0;
+  onAsk: (position: number) => void = () => {};
   private scroller: Scroller = new Scroller();
   private startZoom: number = 1;
   reader?: DocumentReader;
@@ -207,6 +260,54 @@ export struct FilePreview {
     this.load(previewNumber(this.card.meta, target), target);
   }
 
+  private remember(value: number): void {
+    if (this.card.meta.kind === 'image') { return; }
+    this.at = value;
+    try { this.reader?.store.rememberPosition(this.thread, this.card.meta.id, value); } catch {}
+  }
+
+  private async search(): Promise<void> {
+    if (!this.reader || this.busy || !this.query.trim()) { return; }
+    const epoch = ++this.sequence;
+    this.busy = true;
+    const key = this.query.toLowerCase().trim();
+    const meta = this.card.meta;
+    const point = new FilePoint();
+    const pdf = meta.kind === 'pdf';
+    const first = pdf && this.at < meta.pages ? this.at + 1 : 1;
+    let fallback = 0;
+    const match = (page: FilePage): boolean => {
+      const offset = page.text.toLowerCase().indexOf(key);
+      if (offset < 0) { return true; }
+      if (pdf) { point.page = page.page; }
+      else {
+        const line = page.first + page.text.slice(0, offset).split('\n').length - 1;
+        if (!fallback) { fallback = line; }
+        let n = offset;
+        while (n >= 0) {
+          const found = page.first + page.text.slice(0, n).split('\n').length - 1;
+          if (found > this.at) { point.first = found; point.last = found; break; }
+          const newline = page.text.indexOf('\n', n);
+          n = newline < 0 ? -1 : page.text.toLowerCase().indexOf(key, newline + 1);
+        }
+      }
+      return !(point.page || point.first);
+    };
+    const live = (): boolean => this.sequence === epoch;
+    try {
+      await this.reader.scan(this.thread, meta, first, meta.pages, false, live, match);
+      if (pdf && !point.page && first > 1) { await this.reader.scan(this.thread, meta, 1, first - 1, false, live, match); }
+      if (!live()) { return; }
+      if (!point.first && fallback) { point.first = fallback; point.last = fallback; }
+      if (!point.first && !point.page) { this.jumpError = '可提取文字中未找到，扫描页可能没有文字层。'; return; }
+      await this.load(previewNumber(meta, point), point);
+    } catch (error) {
+      if (live()) { this.jumpError = fileIssue(error as Error); }
+    } finally {
+      if (live()) { this.busy = false; }
+    }
+  }
+
   private async load(n: number, location?: FilePoint): Promise<void> {
     const epoch = ++this.sequence;
     this.busy = true;
@@ -221,6 +322,7 @@ export struct FilePreview {
         (): boolean => this.sequence === epoch, this.whole);
       if (epoch !== this.sequence) { return; }
       this.view = result;
+      this.remember(result.lines[result.focus]?.n ?? n);
       this.jump = '';
       if (result.lines.length) {
         setTimeout(() => {
@@ -228,10 +330,27 @@ export struct FilePreview {
         }, 60);
       }
     } catch (error) {
-      if (epoch === this.sequence) { this.issue = fileIssue(error as Error); }
+      if (epoch === this.sequence) {
+        const failed = new FileView();
+        failed.number = n;
+        failed.total = previewCount(this.card.meta);
+        this.view = failed;
+        this.issue = fileIssue(error as Error);
+      }
     } finally {
       if (epoch === this.sequence) { this.busy = false; }
     }
+  }
+
+  private cellsAt(line: PreviewLine, change: number): void {
+    line.at = Math.max(0, Math.min(line.cells.length - 1, line.at + change));
+    const next = new FileView();
+    next.number = this.view.number;
+    next.total = this.view.total;
+    next.caption = this.view.caption;
+    next.focus = this.view.focus;
+    next.lines = this.view.lines.slice();
+    this.view = next;
   }
 
   @Builder
@@ -250,6 +369,38 @@ export struct FilePreview {
         }.layoutWeight(1).alignItems(HorizontalAlign.Start)
         Button('完成').fontSize(15).fontColor($r('app.color.source')).backgroundColor(Color.Transparent).onClick(() => this.onClose())
       }.width('100%')
+      if (this.card.meta.warning) {
+        Text(this.card.meta.warning).fontSize(12).fontColor($r('app.color.secondary')).width('100%')
+      }
+      if (this.card.meta.kind !== 'image') {
+        Row({ space: 6 }) {
+          TextInput({ text: this.query, placeholder: '搜索文档文字' }).layoutWeight(1).height(36).fontSize(14)
+            .maxLength(80).onChange((value: string) => { this.query = value; }).onSubmit(() => { this.search(); })
+          Button(this.busy && this.query ? '取消' : '查找下一个').height(36).fontSize(13).fontColor($r('app.color.source'))
+            .backgroundColor($r('app.color.surface')).enabled(!!this.query.trim())
+            .onClick(() => { if (this.busy) { this.sequence++; this.busy = false; } else { this.search(); } })
+        }.width('100%')
+      }
+      if (this.card.meta.outline?.length) {
+        Scroll() {
+          Row({ space: 6 }) {
+            ForEach(this.card.meta.outline, (chapter: string) => {
+              Button(chapter).height(34).fontSize(13).fontColor($r('app.color.source')).backgroundColor($r('app.color.surface'))
+                .onClick(() => { this.jump = chapter.split(' · ')[0]; this.goTo(); })
+            }, (chapter: string, i: number): string => i + chapter)
+          }
+        }.width('100%').height(36).scrollable(ScrollDirection.Horizontal)
+      }
+      if (this.card.meta.sheets) {
+        Scroll() {
+          Row({ space: 6 }) {
+            ForEach(this.card.meta.sheets, (sheet: SheetInfo) => {
+              Button(sheet.name).fontSize(13).height(32).fontColor($r('app.color.ink')).backgroundColor($r('app.color.surface'))
+                .onClick(() => { this.jump = sheet.first.toString(); this.goTo(); })
+            }, (sheet: SheetInfo): string => sheet.name)
+          }
+        }.width('100%').height(36).scrollable(ScrollDirection.Horizontal)
+      }
       if (this.busy || this.issue) {
         Text(this.issue || '正在本机打开…').fontSize(15).fontColor($r('app.color.secondary')).layoutWeight(1)
       } else if (this.view.image) {
@@ -276,6 +427,11 @@ export struct FilePreview {
             PanGesture({ fingers: 1, distance: 5 }).onActionStart(() => this.beginMove())
               .onActionUpdate((event: GestureEvent) => {
                 this.move(this.originX + event.offsetX, this.originY + event.offsetY);
+              }).onActionEnd((event: GestureEvent) => {
+                if (this.card.meta.kind === 'image' && this.zoom === 1 && Math.abs(event.offsetX) > 52 &&
+                  Math.abs(event.offsetX) > Math.abs(event.offsetY)) {
+                  this.onAction(event.offsetX < 0 ? 'nextImage' : 'previousImage');
+                }
               }),
             TapGesture().onAction((event: GestureEvent) => {
               this.beginMove();
@@ -288,13 +444,38 @@ export struct FilePreview {
           ForEach(this.view.lines, (line: PreviewLine) => {
             ListItem() {
               Row({ space: 8 }) {
-                Text(line.n.toString()).fontSize(12).fontColor($r('app.color.secondary')).width(48).textAlign(TextAlign.End)
-                Text(line.text || ' ').fontSize(14).fontFamily('monospace').lineHeight(22).layoutWeight(1)
-                  .fontColor(line.focus ? $r('app.color.source') : $r('app.color.ink')).copyOption(CopyOptions.LocalDevice)
+                Text(line.row || line.n.toString()).fontSize(12).fontColor($r('app.color.secondary')).width(48).textAlign(TextAlign.End)
+                if (this.card.meta.kind === 'sheet') {
+                  Scroll() {
+                    Row({ space: 2 }) {
+                      if (line.at > 0) {
+                        Button('‹').width(32).height(40).onClick(() => this.cellsAt(line, -12))
+                      }
+                      ForEach(line.cells.slice(line.at, line.at + 12), (cell: PreviewCell) => {
+                        Column({ space: 3 }) {
+                          Text(cell.address || line.sheet).fontWeight(FontWeight.Medium).fontSize(11)
+                            .fontColor(cell.focus ? $r('app.color.launch_background') : $r('app.color.source'))
+                          Text(cell.value).fontSize(14).fontColor(cell.focus ? $r('app.color.launch_background') : $r('app.color.ink'))
+                            .copyOption(CopyOptions.LocalDevice)
+                        }.alignItems(HorizontalAlign.Start).padding(8).constraintSize({ minWidth: 94, maxWidth: 240 })
+                          .borderRadius(6).backgroundColor(cell.focus ? $r('app.color.ink') : $r('app.color.surface'))
+                      }, (cell: PreviewCell, i: number): string => cell.address + i + '/' + line.at)
+                      if (line.at + 12 < line.cells.length) {
+                        Button('›').width(32).height(40).onClick(() => this.cellsAt(line, 12))
+                      }
+                    }
+                  }.scrollable(ScrollDirection.Horizontal).layoutWeight(1).align(Alignment.Start)
+                } else {
+                  Text(line.text || ' ').fontSize(this.card.meta.kind === 'word' || this.card.meta.kind === 'slides' ? 17 : 14)
+                    .fontFamily(this.card.meta.kind === 'code' ? 'monospace' : 'sans-serif').lineHeight(24).layoutWeight(1)
+                    .fontColor(line.focus || line.n === this.at ? $r('app.color.source') : $r('app.color.ink'))
+                    .copyOption(CopyOptions.LocalDevice)
+                }
               }.width('100%').alignItems(VerticalAlign.Top).padding({ top: 2, bottom: 2 })
+                .onClick(() => this.remember(line.n))
                 .backgroundColor(line.focus ? $r('app.color.surface') : Color.Transparent)
             }
-          }, (line: PreviewLine): string => line.n.toString())
+          }, (line: PreviewLine): string => line.n + '/' + line.focus + '/' + this.view.number + '/' + (line.n === this.at) + '/' + line.at)
         }.layoutWeight(1).width('100%')
       }
       Text(this.jumpError || this.view.caption).fontColor(this.jumpError ? $r('app.color.warning') : $r('app.color.secondary')).fontSize(13)
@@ -314,16 +495,29 @@ export struct FilePreview {
         Button(this.whole ? '查看引用区域' : '查看全图').onClick(() => { this.whole = !this.whole; this.load(1); })
           .fontColor($r('app.color.source')).backgroundColor($r('app.color.surface'))
       }
+      if (this.card.meta.kind !== 'image' && !this.busy && !this.issue) {
+        Button(this.card.meta.kind === 'pdf' ? '询问第 ' + this.at + ' 页' : '询问当前位置 · ' + this.at)
+          .width('100%').height(42).backgroundColor($r('app.color.ink')).fontColor($r('app.color.launch_background'))
+          .onClick(() => this.onAsk(this.at))
+      }
+      if (this.issue && !this.busy) {
+        Button('重试打开').onClick(() => this.load(this.view.number))
+      }
       if (this.draft) {
         Scroll() {
           Row({ space: 6 }) {
+            if (this.card.ref.focus) { this.Control('取消指定位置', 'resetFocus', true) }
+            if (this.card.meta.kind === 'pdf' && this.card.meta.pages <= 10 && !this.card.meta.protectedPdf && !this.card.meta.encrypted) {
+              this.Control(this.card.ref.pagesOnly ? '✓ 仅按页' : '按页发送', 'pagesOnly', true)
+            }
             if (this.count > 1) {
               this.Control('前移', 'before', this.index > 0)
               this.Control('后移', 'after', this.index < this.count - 1)
             }
             if (this.card.meta.kind === 'image' || this.card.meta.kind === 'pdf') {
-              this.Control(this.card.ref.ocr ? '✓ 仅文字' : '仅文字', 'ocr', true)
+              this.Control(!this.card.ref.ocr && !this.card.ref.detail ? '✓ 自动' : '自动', 'auto', true)
               this.Control(this.card.ref.detail ? '✓ 高清' : '高清', 'detail', true)
+              this.Control(this.card.ref.ocr ? '✓ 仅文字' : '仅文字', 'ocr', true)
             }
           }
         }.scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off).width('100%').height(44)

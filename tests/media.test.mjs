@@ -22,10 +22,10 @@ test('a picker cancellation leaves draft and files unchanged',async t=>{
   const {p,add}=await setup(t);await add('f.md');p.onDraft('a note');p.attachMenu();await p.selectFiles('album');
   assert.equal(p.fileCards.length,1);assert.equal(p.draft,'a note');assert.equal(p.preparingFile,'');
 });
-test('multi-select skips unsupported formats but preserves valid files and originals',async t=>{
+test('multi-select retains a retryable error next to valid files and originals',async t=>{
   const {x,p,seed}=await setup(t);x.media.docs=[seed('private.xlsx'),seed('readme.md')];
-  await p.selectFiles('document');assert.equal(p.fileCards.length,1);assert.equal(p.fileCards[0].meta.name,'readme.md');
-  assert(x.media.docs.every(existsSync));assert.match(p.notice,/支持/);
+  await p.selectFiles('document');assert.equal(p.fileCards.length,2);assert.equal(p.fileCards[1].meta.name,'readme.md');
+  assert(x.media.docs.every(existsSync));assert.equal(p.fileCards[0].status,'failed');
 });
 test('camera picker stores only an app-owned transient JPEG and deletes the capture after import',async t=>{
   const {x,p,scratch}=await setup(t);x.media.camera=true;p.attachMenu();await p.selectFiles('camera');
@@ -43,10 +43,11 @@ test('non-image clipboard content fails closed',async t=>{
   const {x,p}=await setup(t);await p.selectFiles('paste');assert.equal(p.fileCards.length,0);
   assert.match(p.notice,/复制一张/);assert.equal(x.requests.length,0);
 });
-test('long screenshot uses overlapping cropped image inputs',async t=>{
-  const {x,add,send}=await setup(t);Object.assign(x.media,{width:800,height:7600});await add('scroll.png');
+test('long screenshot uses overlapping cropped image inputs without a tool-capable provider',async t=>{
+  const {x,add,send}=await setup(t,{responses:false});Object.assign(x.media,{width:800,height:7600});await add('scroll.png');
   const req=await send();const images=lastText(req).slice(1);
-  assert.equal(images.length,5);const pieces=x.media.pixels.slice(1).map(p=>p.transforms.at(-1)[1]);
+  assert.equal(images.length,6);assert.equal(x.media.pixels[1].size.height,1600);
+  assert.equal(x.media.pixels[1].transforms.length,0);const pieces=x.media.pixels.slice(2).map(p=>p.transforms.at(-1)[1]);
   for(let i=1;i<pieces.length;i++)assert(pieces[i].y<pieces[i-1].y+pieces[i-1].size.height);
   assert.equal(pieces[0].y,0);assert(x.media.pixels.every(p=>p.released));
 });
@@ -67,7 +68,11 @@ test('oversized pixel dimensions are rejected before allocating a decoded buffer
   await assert.rejects(add('enormous.jpg'));assert.equal(x.media.pixels.length,0);
 });
 test('a failed image pack releases its pixel map',async t=>{
-  const {x,add}=await setup(t);x.media.packFail=true;await assert.rejects(add('bad.png'));assert(x.media.pixels[0].released);
+  const {x,add,m,p}=await setup(t);x.media.packFail=true;const saved=await add('bad.png');
+  assert(x.media.pixels[0].released);assert(saved.meta.previewIssue);assert.equal(saved.thumbnail,'');
+  await assert.rejects(m.reader.picture(p.current,saved.meta,'auto','full',()=>true));
+  assert(x.media.pixels.at(-1).released);x.media.packFail=false;
+  assert.equal((await m.reader.picture(p.current,saved.meta,'preview','full',()=>true)).images.length,1);
 });
 test('file preview reorder, flags and deletion are faithfully persisted',async t=>{
   const {p,add,boot}=await setup(t);await add('a.txt');await add('b.jpg');await p.previewFile(p.fileCards[1].ref,true);
@@ -129,7 +134,7 @@ test('canceling password entry does not archive selected protected file',async t
 test('empty scanned PDF text falls back to local OCR, whose result is attributed to its page',async t=>{
   const {x,p,add,send,reply,db,scratch}=await setup(t);x.media.pages=[''];x.media.ocrText='本机识别的扫描页内容';
   await add('paper.pdf');const req=await send();assert.match(lastText(req)[0].text,/本机识别的扫描/);
-  assert.equal(lastText(req).length,1);assert.equal(db.first('SELECT source FROM attachment_pages'),'ocr');
+  assert.equal(lastText(req).length,2);assert.equal(lastText(req)[1].type,'input_image');assert.equal(db.first('SELECT source FROM attachment_pages'),'ocr');
   await reply();assert.equal(p.turns[1].fileCitations[0].page,1);assert.deepEqual(scratch(),[]);
 });
 test('scanned page OCR failure provides a page image when vision is allowed',async t=>{

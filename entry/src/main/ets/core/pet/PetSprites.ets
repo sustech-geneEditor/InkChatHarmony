@@ -397,6 +397,24 @@ export function drawCrabFile(action: string, tick: number, busy: boolean): PetFr
     f.stamp(6, bottom, ['dddddddddddd','dwggggggggwd','dwgggggyggwd','dwgttgggggwd','dwmmmmgttgwd',
       'dwttttttttwd','dwwwwwwwhwwd','dddddddddddd']);
     f.star(14 - rise, 17 - rise, 8);
+  } else if (action === 'importFile') {
+    f.stamp(7, 12 + rise, ['dddddddddd','dwwwwwwwwd','dwmwwmmwwd','dwwwwwwwwd','dwwwwwwwwd']);
+    f.stamp(5, 15, ['dddddddddddddd','dyyyyymmyyyyyd','dyyyyymmyyyyyd','dyyymmmmmmyyyd',
+      'dyyyymmmmyyyyd','dyyyyymmyyyyyd','daaaaaaaaaaaad','dddddddddddddd']);
+    if (rise > 0) { f.star(20, 11 - rise, 9); }
+  } else if (action === 'table') {
+    f.stamp(5, bottom, ['dddddddddddddd','dmmmmmmmmmmmmd','dwwtwwtwwtwwwd','dttttttttttttd',
+      'dwwtwwtwwtwwwd','dttttttttttttd','dwwtwwtwwtwwwd','dddddddddddddd']);
+    f.rect(9, bottom + 2 + 2 * Math.floor(n / 4), 2, 1, 15);
+    f.rect(12, bottom + 2 + 2 * Math.floor(n / 4), 2, 1, 10);
+  } else if (action === 'paging') {
+    f.stamp(5, bottom, ['.ddddd..ddddd.','dwwwwwddwwwwwd','dwssswdlwssswd','dwwwwwdlwwwwwd',
+      'dwsswwdlwsswwd','dwwwwwdhwwwwwd','dtttttdhtttttd','dddddddddddddd']);
+    f.rect(15 - Math.floor(n * 0.8), bottom, 2, 6, 17);
+  } else if (action === 'consent') {
+    f.stamp(7, bottom, ['dddddddddd','dwwmmmmwwd','dwmwwwwmwd','dwwwwmmwwd','dwwwmwwwwd',
+      'dwwwwwwwwd','dwwwhwwwwd','dddddddddd']);
+    if (n > 4) { f.star(20, 5 + rise, 15); }
   } else if (action === 'folder') {
     f.stamp(7, 14 - rise, ['dddddddddd','dwwwwwwwwd','dwsswsswwd','dwwwwwwwwd','dwwwwwwwwd']);
     f.stamp(5, 16, ['dddddd........','dyyyyddddddddd','dybbbbbbbbbbyd','dyyyyywyyyyaad','dyyyyyyyyyaaad','dayyyyyyyaaard','.dddddddddddd.']);

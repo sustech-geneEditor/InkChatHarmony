@@ -11,7 +11,8 @@ for (const [kind,names] of Object.entries({
   image:['图库.JPG','长截图.PNG','旅行.heic','cat.webp','sample.jpeg','移动照片.heif'],
   pdf:['报告.Pdf','论文.pdf'],text:['毕业设计.md','说明.txt','article.tex','server.log'],
   code:['主程序.py','utils.ets','design.sv','model.CPP','controller.vhd','analysis.ipynb','build.gradle','reply.tsx','config.json5','Dockerfile'],
-  '':['预算.xlsx','简历.docx','export.csv','setup.exe','paper.pdf.zip','vector.svg','a','secret.env']
+  sheet:['预算.xlsx','export.csv','view.tsv'],word:['简历.docx'],slides:['会议.pptx'],
+  '':['setup.exe','paper.pdf.zip','vector.svg','a','secret.env']
 })) for(const name of names) test('file kind for '+name,()=>assert.equal(f.fileKind(name),kind));
 
 for(const [name,mb] of [['a.jpg',20],['a.pdf',50],['a.md',5],['a.py',5]]) {
@@ -32,7 +33,7 @@ test('attachment-only history has a generic safe title',()=>assert.match(f.messa
 test('text titles still prefer the question',()=>assert.equal(f.messageTitle('  解释\n这个  ',[new f.FileRef()]),'解释 这个'));
 test('attachment flags are copied without extraneous data',()=>{
   const a=Object.assign(new f.FileRef('a',true,false),{password:'secret',raw:'no'});
-  const b=f.cloneRefs([a])[0];a.id='b';assert.deepEqual(Object.keys(b),['id','detail','ocr']);assert.equal(b.id,'a');
+  const b=f.cloneRefs([a])[0];a.id='b';assert.deepEqual(Object.keys(b),['id','detail','ocr','focus','pagesOnly']);assert.equal(b.id,'a');
 });
 
 for(const [encoding,bytes,want] of [
@@ -91,7 +92,7 @@ test('pure image send uses a real picture part, no internal metadata',async t=>{
 test('text file sent with both memory and web disabled offers file tools only',async t=>{
   const {add,send,reply,p}=await setup(t);await add('hello.py','print("hello")\n');
   const req=await send('看一下');assert(req,p.notice);
-  assert.deepEqual(req.payload.tools.map(v=>v.name),['list_files','get_file_info','search_file','read_file','read_pdf_pages','view_pdf_page','view_image']);
+  assert.deepEqual(req.payload.tools.map(v=>v.name),['list_files','get_file_info','search_file','read_file']);
   assert.match(lastText(req)[0].text,/print/);
   await reply('第一行 [F1]。');assert.equal(p.turns.at(-1).fileCitations[0].first,1);
 });
@@ -115,7 +116,7 @@ test('file-only draft survives restart, same encrypted DB, and correct user scop
   const {x,add,db,boot}=await setup(t);const f=await add('chapter.md','start');
   const p=await boot();assert.equal(p.fileCards[0].meta.id,f.meta.id);
   assert.deepEqual(x.options,{name:'inkchat-v2.db',securityLevel:3,encrypt:true});
-  assert.equal(db.first("SELECT v FROM app_state WHERE k='fileSchema'"),'1');
+  assert.equal(db.first("SELECT v FROM app_state WHERE k='fileSchema'"),'2');
 });
 test('large attachment round trips in exact 256 KiB chunks',async t=>{
   const {x,add,m,db}=await setup(t);const bytes=Uint8Array.from({length:x.FILE_BLOCK*2+199},(_,i)=>i&255);

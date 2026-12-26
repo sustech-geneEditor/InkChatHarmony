@@ -27,10 +27,10 @@ export const STORIES: string[] = ['letterStory','mathStory','bookStory','inkStor
 const STORY_NAMES: string[] = ['爱心印章','聪明过头','偷懒被发现','喷墨翻车','多任务崩溃','我才没有摔倒','梦见小螃蟹'];
 const STORY_LENGTHS: number[] = [100, 72, 64, 54, 72, 48, 80];
 export const FILE_ACTIONS: string[] = [
-  'photo','scan','document','folder','code','files','fileDone','fileFail'
+  'photo','scan','document','folder','code','files','fileDone','fileFail','importFile','paging','table','consent'
 ];
 const FILE_NAMES: string[] = [
-  '捧起照片','扫描文字','逐页精读','翻找文件夹','读代码','整理多份资料','读完打勾','发现缺页'
+  '捧起照片','扫描文字','逐页精读','翻找文件夹','读代码','整理多份资料','读完打勾','发现缺页','收进文件夹','连续翻书','核对表格','等你点头'
 ];
 const SQUID_IDS = PET_ACTIONS.concat(TOP_ACTIONS, SQUID_EXTRAS, FILE_ACTIONS, STORIES);
 const SQUID_NAMES = PET_NAMES.map((title: string, index: number): string =>

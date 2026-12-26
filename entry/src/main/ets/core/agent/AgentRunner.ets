@@ -1,7 +1,7 @@
 import { FileSession } from '../files/FileSession';
 import { FILE_GUIDE } from '../files/FileTools';
-import { FileMessage, pictureMessage, chatFiles } from '../files/FileWire';
-import { fileIssue } from '../files/FileTypes';
+import { FileMessage, pictureMessage, chatFiles, chatAgentWire, fileBodyFits } from '../files/FileWire';
+import { fileIssue, FilePacket } from '../files/FileTypes';
 import { redactReply } from '../tasks/TaskTypes';
 import { Settings, Turn, conversationInput, usesHighReasoning } from '../Chat';
 import { Transport } from '../Transport';
@@ -51,6 +51,8 @@ export class AgentRunner {
   // This value belongs only to the in-flight response filter. A continuation always
   // obtains a fresh grant from its owner, including a hosted web search.
   authorize?: (kind: string, send: (key: string) => void) => void;
+  confirmSearch?: (query: string, resume: (allow: boolean) => void) => void;
+  declinedSearch: boolean = false;
   private key: string = '';
   private started: number = 0;
   private timer: number = -1;
@@ -59,6 +61,8 @@ export class AgentRunner {
   private steps: number = 0;
   private memory?: MemorySession;
   private files?: FileSession;
+  recoverFiles: boolean = false;
+  private usedToolImages: boolean = false;
   private webEnabled: boolean = false;
   private webSteps: number = 0;
   pauseMemory: boolean = false;
@@ -89,11 +93,16 @@ export class AgentRunner {
       this.webEnabled = allowWeb && config.autoWeb !== false;
       this.memory = memory;
       this.files = files;
+      if (files?.capabilities.localOnly(config)) {
+        this.memory = undefined;
+        memory = undefined;
+        this.webEnabled = false;
+      }
       if (files && this.protects(files.packet.text)) {
         this.abort('附件片段中含有当前凭据，已阻止发送。');
         return;
       }
-      if (!config.responses || (!this.webEnabled && !memory && !files)) {
+      if ((!config.responses && (!files || files.capabilities.localOnly(config))) || (!this.webEnabled && !memory && !files)) {
         const task = new Transport((s: string) => this.fragment(s), (s: string, e: string, refused: boolean) => {
           this.quotes = task.quotes;
           this.incompatible = task.incompatible;
@@ -101,7 +110,14 @@ export class AgentRunner {
         });
         this.active = task;
         if (files) {
-          task.startPayload(config, key, chatFiles(config, conversationInput(turns, context, false), files.packet));
+          task.fileRequest = true;
+          const wire = chatFiles(config, conversationInput(turns, context, false), files.packet);
+          if (!fileBodyFits(wire)) {
+            this.recoverFiles = true;
+            this.abort('附件请求过大，请改为按页阅读或减少图片。');
+            return;
+          }
+          task.startPayload(config, key, wire);
         } else {
           task.start(config, key, turns, context, propose);
         }
@@ -113,7 +129,7 @@ export class AgentRunner {
       const turnsForModel = conversationInput(turns, context, false, memory ? 3000 : 0);
       this.input = turnsForModel.slice();
       if (files) {
-        this.input[this.input.length - 1] = pictureMessage(files.packet, turnsForModel[turnsForModel.length - 1].content, true);
+        this.input[this.input.length - 1] = pictureMessage(files.packet, turnsForModel[turnsForModel.length - 1].content, config.responses);
       }
       this.request();
     } catch {
@@ -124,8 +140,15 @@ export class AgentRunner {
   private fileResponse(task: Transport, error: string, offered: boolean): string {
     if (!this.files) { return error; }
     const status = task.searchCode();
-    this.files.capabilities.observe(this.config, this.files.hasImages, offered, status);
+    const rejected = task.rejectedInput();
+    this.recoverFiles = this.recoverFiles || (!!error && [400, 413, 415, 422].includes(status));
+    const pdf = this.files.packet.pdfs.length > 0;
+    this.files.capabilities.observe(this.config, this.files.hasImages, offered, error && status < 300 ? 0 : status,
+      rejected, pdf, this.usedToolImages);
     if (error && (status === 400 || status === 415 || status === 422)) {
+      if (rejected === 'toolImages') { return '服务不支持工具直接返回图片。可改用兼容模式，未自动重发。'; }
+      if (rejected === 'tools') { return '服务不支持函数调用。可用本地摘录重试，未自动重发。'; }
+      if (pdf && rejected !== 'vision') { return '服务拒绝了含整份 PDF 的请求。可在预览中切换为按页阅读，未自动重发。'; }
       if (this.files.hasImages) {
         return '服务拒绝了含图片的请求，可能不支持此格式。可选择仅识别文字或更换模型，未自动重发。';
       }
@@ -168,7 +191,7 @@ export class AgentRunner {
     const web = this.webEnabled && this.webSteps < 2 && !this.pauseWeb;
     const fileTools = this.files?.definitions() ?? [];
     const tools = (web ? this.registry.definitions() : []).concat(this.memory?.definitions() ?? []).concat(fileTools);
-    const offer = this.steps < MAX_STEPS && tools.length > 0;
+    const offer = this.steps < (this.files ? 12 : MAX_STEPS) && tools.length > 0;
     const body: AgentPayload = {
       model: this.config.model, stream: this.config.stream, store: false, input: this.input,
       instructions: this.guidance + (offer ? '' : '本轮无法再调用工具，请根据已有证据完成回答，说明未核实的信息。')
@@ -182,6 +205,7 @@ export class AgentRunner {
       body.reasoning = { effort: 'high' };
     }
     const calls = new ToolCallReader();
+    calls.chat = !this.config.responses;
     const task = new Transport((s: string) => {
       if (!calls.pending) {
         this.fragment(s);
@@ -219,7 +243,31 @@ export class AgentRunner {
       this.invoke(call).catch(() => this.abort('未能完成工具调用，已停止。'));
     });
     this.active = task;
-    task.startAgent(this.config, this.key, JSON.stringify(body), calls);
+    task.fileRequest = !!this.files;
+    const wire = this.config.responses ? JSON.stringify(body) :
+      chatAgentWire(this.config, body.instructions, this.input, body.tools ?? []);
+    if (this.files && !fileBodyFits(wire)) {
+      this.recoverFiles = true;
+      this.abort('附件请求过大，请改为按页阅读或减少图片。');
+      return;
+    }
+    task.startAgent(this.config, this.key, wire, calls);
+  }
+
+  private async maySearch(query: string): Promise<boolean> {
+    if (!this.files) { return true; }
+    const ask = this.confirmSearch;
+    if (!ask || !this.authorize) { return false; }
+    const since = Date.now();
+    this.key = '';
+    clearTimeout(this.timer);
+    const permitted = await new Promise<boolean>((resume: (allow: boolean) => void) => ask(query, resume));
+    if (this.closed) { return false; }
+    this.started += Math.max(0, Date.now() - since);
+    const left = 180000 - (Date.now() - this.started);
+    if (left <= 0) { this.abort('本轮已超过 180 秒，已停止。'); return false; }
+    this.timer = setTimeout(() => this.abort('本轮已超过 180 秒，已停止。'), left);
+    return permitted;
   }
 
   private async invoke(call: AgentItem): Promise<void> {
@@ -234,9 +282,16 @@ export class AgentRunner {
           return;
         }
         const output: AgentItem = { type: 'function_call_output', call_id: call.call_id, output: packet.text };
+        if (packet.images.length && this.config.responses && this.files.capabilities.state(this.config, 'toolImages') === 'accepted') {
+          output.output = pictureMessage(packet, '', true).content;
+          this.usedToolImages = true;
+        }
         this.input.push(output);
-        if (packet.images.length) {
-          this.input.push(pictureMessage(packet, '', true));
+        if (packet.images.length && typeof output.output === 'string') {
+          const photo = new FilePacket();
+          photo.text = '对应上一步工具结果的图片，仅供分析。';
+          photo.images = packet.images;
+          this.input.push(pictureMessage(photo, '', this.config.responses));
         }
         this.next('model', () => this.request());
       } catch (error) {
@@ -263,6 +318,12 @@ export class AgentRunner {
       const cached = this.cache.get(normalized);
       if (cached) {
         output = cached;
+      } else if (this.files && !await this.maySearch(args.query)) {
+        if (this.closed) { return; }
+        this.declinedSearch = true;
+        this.webEnabled = false;
+        this.guidance = '用户取消联网。本轮请仅依据当前资料回答，说明无法核实的内容。' + FILE_GUIDE;
+        output = '{"status":"blocked","summary":"本轮不再联网，请使用已有资料完成回答。"}';
       } else {
         const result = await new Promise<ToolResult>((resolve) => {
           this.next('web', (secret: string) => {
@@ -296,7 +357,7 @@ export class AgentRunner {
   }
 
   usedWeb(): boolean {
-    return this.webSteps > 0;
+    return this.queries.length > 0 || (this.webSteps > 0 && !this.declinedSearch);
   }
 
   searchInfo(text: string, interrupted: boolean): SearchInfo {
@@ -342,8 +403,9 @@ export class AgentRunner {
     this.files = undefined;
     this.input = [];
     this.cache.clear();
-    this.queries = [];
+    this.confirmSearch = undefined;
     this.lastText = '';
     this.complete(safeText, this.cancelled || error, refused);
+    this.queries = [];
   }
 }

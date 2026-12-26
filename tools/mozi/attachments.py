@@ -75,6 +75,49 @@ def stationery(f,action,n,x,y):
             if n>4: star(d,x-3,y+2, MINT,2)
         else:
             if n<6: box(d,8,10-n,2,3,ROSE)
+    elif action=='paging':
+        # Little open book with a moving leaf and contrasting ribbon.
+        sheet(d,x-4,y+2,26,21,TEAL)
+        for j in (x-3,x+9):
+            sheet(d,j,y,12,21)
+            for k in range(4):
+                box(d,j+3,y+5+k*3,6-(k%3),1,SHADOW)
+        box(d,x+6,y+13,3,10,ROSE)
+        u=[9,9,8,6,4,1,-1,-4,-6,-9,-9,-9][n]
+        d.polygon([(x+9,y+2),(x+9+u,y-2-lift//2),(x+9+u,y+15-lift//2),(x+9,y+18)],
+                  fill=WHITE,outline=VIOLET)
+    elif action=='table':
+        sheet(d,x-2,y-1,24,26)
+        box(d,x+1,y+2,18,4,TEAL)
+        for j in range(3):
+            for k in range(3):
+                xx,yy=x+1+k*6,y+7+j*4
+                active=(j==n//4 and k==1)
+                box(d,xx,yy,5,3,GOLD if active else ('#DAEAE9' if j%2==0 else '#BFE6DF'))
+                box(d,xx+1,yy+1,1+(k+j)%3,1,INK if active else TEAL)
+        box(d,x+4,y+20,14,2,VIOLET)
+        box(d,x+4,y+20,n+2,2,ROSE)
+    elif action=='consent':
+        # Question bubble is supported by the arm, with a tiny nod, never floating over the eyes.
+        sheet(d,x-2,y-3,24,23,'#F5FFFF')
+        d.polygon([(x+1,y+16),(x+1,y+23),(x+9,y+16)],fill=INK)
+        d.polygon([(x+3,y+15),(x+3,y+19),(x+8,y+15)],fill='#F5FFFF')
+        off=lift//4
+        box(d,x+6,y+1-off,8,3,TEAL)
+        box(d,x+4,y+3-off,4,3,TEAL)
+        box(d,x+12,y+3-off,4,5,TEAL)
+        box(d,x+9,y+7-off,5,3,TEAL)
+        box(d,x+8,y+9-off,4,3,TEAL)
+        box(d,x+8,y+14-off,4,3,ROSE)
+        if 3<=n<=7:star(d,x+2,y-5,GOLD,2)
+    elif action=='importFile':
+        sheet(d,x-2,y+2,24,22,'#D48245')
+        sheet(d,x,y-5+lift,19,17,WHITE)
+        for k in range(2): box(d,x+3,y-1+lift+4*k,10,2,SHADOW)
+        sheet(d,x-3,y+9,25,16,GOLD)
+        box(d,x+8,y+10,4,8,TEAL)
+        d.polygon([(x+4,y+16),(x+15,y+16),(x+10,y+21)],fill=TEAL)
+        if lift>4:star(d,x+17,y+2,ROSE,2)
     elif action=='folder':
         sheet(d,x-2,y+4,25,19,'#E49045')
         sheet(d,x-1,y+1,11,10,GOLD)
@@ -113,11 +156,12 @@ def file_motion(action,n,pose):
     x=31 if action in ('photo','folder','files') else 33
     if action=='fileFail': x+=breeze(n*2)
     y=20+dy
+    if action in ('paging','table','importFile','consent'): x=32
     # Far arm supports the back; the near one curves up to point at the page.
     leg(f,p,[(20,30,2),(25,42,2),(34,46+dy,2),(45,45+dy,2),(46,40+dy,2)])
     stationery(f,action,n,x,y)
     tap=[0,1,2,3,4,3,2,1,0,0,0,0][n]
-    tip = (x+5,y+10+tap) if action in ('document','scan') else (x+3,y+17+breeze(n))
+    tip = (x+5,y+10+tap) if action in ('document','scan','table','paging') else (x+3,y+17+breeze(n))
     leg(f,p,[(11,30,3),(12,40,3),(17,44,3),(24,45+dy,3),(30,y+18,2),(*tip,2)])
     leg(f,p,[(21,39,2),(23,49,2),(34,50,2),(42,y+24,2),(46,y+21,2)])
     f.alpha_composite(reader(n,top))

@@ -33,6 +33,13 @@ function networkHint(code: number): string {
 // One HttpRequest per step. Late network callbacks become no-ops after stop().
 export class Transport {
   private request: http.HttpRequest = http.createHttp();
+  fileRequest: boolean = false;
+  private rejectionTimer: number = -1;
+
+  rejectedInput(): string {
+    return this.fileRequest && [400, 415, 422].includes(this.status) ? this.reader.unsupportedFeature() : '';
+  }
+
   private reader: ReplyReader = new ReplyReader();
   private decoder: util.TextDecoder = util.TextDecoder.create('utf-8');
   private ended: boolean = false;
@@ -282,6 +289,15 @@ export class Transport {
     }
     const message = statusHint(this.status);
     if (message) {
+      if (this.fileRequest && !this.ended && [400, 415, 422].includes(this.status)) {
+        if (this.rejectionTimer < 0) {
+          this.rejectionTimer = setTimeout(() => {
+            this.ended = true;
+            this.checkEnd();
+          }, 500);
+        }
+        return;
+      }
       this.incompatible = !!this.reader.proposals && (this.status === 400 || this.status === 422);
       this.reader.text = '';
       if (this.reader.search && (this.status === 400 || this.status === 422)) {
@@ -313,6 +329,7 @@ export class Transport {
     }
     this.closed = true;
     clearTimeout(this.timeout);
+    clearTimeout(this.rejectionTimer);
     clearTimeout(this.pulse);
     if ((this.reader.search || this.reader.calls) && error && this.reason !== 'stop') {
       const seconds = Math.max(0, Math.round((Date.now() - this.started) / 1000));

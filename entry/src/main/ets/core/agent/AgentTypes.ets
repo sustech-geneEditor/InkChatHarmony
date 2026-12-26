@@ -1,3 +1,4 @@
+import type { FilePart } from '../files/FileWire';
 import { Settings } from '../Chat';
 import { SearchInfo } from '../WebSearch';
 
@@ -8,7 +9,7 @@ export interface AgentItem {
   call_id?: string;
   name?: string;
   arguments?: string;
-  output?: string;
+  output?: string | FilePart[];
   status?: string;
   phase?: string;
   role?: string;
@@ -37,6 +38,9 @@ export interface ToolFields {
   end?: ToolField;
   page?: ToolField;
   region?: ToolField;
+  sheet?: ToolField;
+  range?: ToolField;
+  operation?: ToolField;
   type?: ToolField;
   content?: ToolField;
   description?: ToolField;

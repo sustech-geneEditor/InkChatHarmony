@@ -340,7 +340,7 @@ export class PetController {
       if (kind !== 'failed' || this.special !== 'error' || now >= this.specialUntil) {
         this.react(kind === 'failed' ? 'flip' : 'error', now, 1200);
       }
-    } else if (kind === 'stage' && FILE_ACTIONS.includes(stage)) {
+    } else if ((kind === 'stage' || kind === 'attachments') && FILE_ACTIONS.includes(stage)) {
       this.react(stage, now, 1180);
     } else if (kind === 'stage' && (stage === 'read' || stage === 'web' || stage === 'history' || stage === 'note')) {
       this.react(this.working(now), now, 700);

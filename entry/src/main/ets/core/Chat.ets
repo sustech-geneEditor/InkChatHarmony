@@ -22,6 +22,8 @@ export class Settings {
 export class Turn {
   files?: FileRef[];
   fileContext?: boolean;
+  fileAnchor?: FileRef;
+  fileSources?: string[];
   fileCitations?: FileCitation[];
   at?: number;
   mode?: string;
@@ -224,6 +226,10 @@ interface Choice {
   finish_reason?: string;
 }
 
+interface ServiceError {
+  code?: string;
+  param?: string;
+}
 interface Packet extends Output {
   type?: string;
   item?: OutputItem;
@@ -231,7 +237,7 @@ interface Packet extends Output {
   delta?: string;
   text?: string;
   response?: Output;
-  error?: Object;
+  error?: ServiceError;
 }
 
 function responseText(data: Output): string {
@@ -266,6 +272,23 @@ export class ReplyReader {
   private event: string = '';
   private streaming: boolean = false;
   private done: boolean = false;
+
+  // Gateways also use HTTP 400 for billing, bad parameters and context limits. Only
+  // expose a recognized machine code, never a provider message or response body.
+  unsupportedFeature(): string {
+    if (this.streaming || this.buffer.length > 32768 || !this.buffer) { return ''; }
+    try {
+      const err = (JSON.parse(this.buffer) as Packet).error;
+      if (!err || typeof err.code !== 'string') { return ''; }
+      const code = err.code.toLowerCase();
+      if (['unsupported_image_input', 'image_input_not_supported', 'vision_not_supported'].includes(code)) { return 'vision'; }
+      if (['unsupported_pdf_input', 'pdf_not_supported', 'pdf_input_not_supported'].includes(code)) { return 'pdf'; }
+      if (['tools_not_supported', 'function_calling_not_supported', 'unsupported_tools'].includes(code)) { return 'tools'; }
+      if (['multimodal_tool_output_not_supported', 'tool_images_not_supported'].includes(code)) { return 'toolImages'; }
+      if (code === 'unsupported_parameter' && err.param === 'tools') { return 'tools'; }
+    } catch { return ''; }
+    return '';
+  }
 
   terminal(): boolean {
     return this.streaming && (this.done || !!this.issue);
@@ -379,7 +402,7 @@ export class ReplyReader {
           this.done = true;
           if (first.finish_reason === 'length') {
             this.issue = '已达到模型输出上限，回复可能不完整。';
-          } else if (first.finish_reason !== 'stop' && !(this.proposals && first.finish_reason === 'tool_calls')) {
+          } else if (first.finish_reason !== 'stop' && !((this.proposals || this.calls?.chat) && first.finish_reason === 'tool_calls')) {
             this.issue = '服务未返回完整的文字回复。';
           }
         }

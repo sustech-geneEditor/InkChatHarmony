@@ -4,17 +4,20 @@ import { deviceInfo } from '@kit.BasicServicesKit';
 import { textRecognition } from '@kit.CoreVisionKit';
 import { pdfService } from '@kit.PDFKit';
 import { FilePage, MAX_PAGES } from './FileTypes';
-import { rotatedPhoto, pictureSlices } from './FileText';
+import { rotatedPhoto, pictureSlices, fileSecret } from './FileText';
 
 export class PictureData {
   width: number = 0;
   height: number = 0;
   images: string[] = [];
   ocr: string = '';
+  previewFailed: boolean = false;
 }
 
 export class PdfData {
   count: number = 0;
+  encrypted: boolean = false;
+  outline: string[] = [];
   pages: FilePage[] = [];
   picture: string = '';
   issue: string = '';
@@ -24,7 +27,10 @@ export async function packImage(pixels: image.PixelMap, quality: number): Promis
   try {
     const packer = image.createImagePacker();
     try {
-      return await packer.packToData(pixels, { format: 'image/jpeg', quality: quality, needsPackProperties: false });
+      const options: image.PackingOption = { format: 'image/jpeg', quality: quality, needsPackProperties: false };
+      // packToData is API 13+. API 12 still supports packing the same metadata-free JPEG.
+      if (deviceInfo.sdkApiVersion < 13) { return await packer.packing(pixels, options); }
+      return await packer.packToData(pixels, options);
     } finally {
       await packer.release();
     }
@@ -85,6 +91,7 @@ async function cropImage(pixels: image.PixelMap, area: string, part: number, tot
 
 export async function processPicture(buffer: ArrayBuffer, mode: string, area: string): Promise<PictureData> {
   const source = image.createImageSource(buffer);
+  if (!source) { throw new Error('无法识别图片格式，请重新选择原图。'); }
   const data = new PictureData();
   try {
     const size = (await source.getImageInfo()).size;
@@ -95,24 +102,44 @@ export async function processPicture(buffer: ArrayBuffer, mode: string, area: st
     try { angle = rotatedPhoto(await source.getImageProperty(image.PropertyKey.ORIENTATION)); } catch {}
     data.width = angle >= 5 ? size.height : size.width;
     data.height = angle >= 5 ? size.width : size.height;
-    const split = area === 'full' && mode !== 'thumb' && mode !== 'preview' ?
+    const tile = /^tile_[1-8]$/.test(area) ? Number(area.slice(5)) : 0;
+    const split = tile || (area === 'full' && !['thumb', 'preview', 'overview'].includes(mode)) ?
       pictureSlices(size.width, size.height) : 1;
+    if (tile && (tile > split || split === 1)) { throw new Error('长图分段超出范围。'); }
     const edge = mode === 'thumb' ? 160 : (mode === 'detail' || mode === 'preview' ? 2560 : 1600);
-    const scale = Math.min(1, edge * split / Math.max(size.width, size.height),
+    const overview = split > 1 && !tile && mode !== 'ocr';
+    let encoded = 0;
+    const scale = Math.min(1, (overview ? 2560 : edge) * split / Math.max(size.width, size.height),
       Math.sqrt(8000000 / (size.width * size.height)), 12000 / Math.max(size.width, size.height));
-    for (let part = 0; part < split; part++) {
-      const pixels = await source.createPixelMap({
-        editable: true, desiredPixelFormat: image.PixelMapFormat.RGBA_8888,
-        desiredSize: { width: Math.max(1, Math.round(size.width * scale)), height: Math.max(1, Math.round(size.height * scale)) }
-      });
+    const begin = tile ? tile - 1 : (overview ? -1 : 0);
+    for (let part = begin; part < (tile || split); part++) {
+      const ratio = part < 0 ? Math.min(1, 1600 / Math.max(size.width, size.height)) : scale;
+      const desired: image.Size = { width: Math.max(1, Math.round(size.width * ratio)),
+        height: Math.max(1, Math.round(size.height * ratio)) };
+      let pixels: image.PixelMap;
+      try {
+        pixels = await source.createPixelMap({ editable: true, desiredPixelFormat: image.PixelMapFormat.RGBA_8888, desiredSize: desired });
+      } catch {
+        // Some HEIF decoders only offer the native format. Keep the same bounded target size.
+        pixels = await source.createPixelMap({ editable: true, desiredSize: desired });
+      }
       try {
         await correctOrientation(pixels, angle);
-        await cropImage(pixels, area, part, split);
+        if (part >= 0) { await cropImage(pixels, area, part, split); }
         if (mode === 'ocr') {
           const text = await localOcr(pixels);
           if (text) { data.ocr += (data.ocr ? '\n' : '') + text; }
         } else {
-          data.images.push(await imageUrl(pixels, mode === 'detail' || mode === 'preview'));
+          try {
+            const url = await imageUrl(pixels, mode === 'detail' || mode === 'preview' || (overview && part >= 0));
+            encoded += url.length;
+            if (encoded > 20 * 1024 * 1024) { throw new Error('图片编码后过大，请先裁剪或选择仅文字。'); }
+            data.images.push(url);
+          } catch (error) {
+            if (mode !== 'thumb') { throw error as Error; }
+            // Pixel decoding succeeded. A missing thumbnail must not discard the original.
+            data.previewFailed = true;
+          }
         }
       } finally {
         await pixels.release();
@@ -135,7 +162,50 @@ function renderPdf(page: pdfService.PdfPage, edge: number): image.PixelMap {
   matrix.width = Math.max(1, Math.round(width * scale));
   matrix.height = Math.max(1, Math.round(height * scale));
   matrix.rotate = 0;
-  return page.getAreaPixelMap(matrix, matrix.width, matrix.height, false, true);
+  try {
+    return page.getAreaPixelMap(matrix, matrix.width, matrix.height, false, true);
+  } catch {
+    // A few PDFKit versions cannot rasterize a custom rectangle. Keep the fallback bounded.
+    try { return page.getCustomPagePixelMap(matrix, false, true); }
+    catch {
+      if (width * height > 4000000 || width > 4096 || height > 4096) { throw new Error('无法生成此页图像。'); }
+      return page.getPagePixelMap();
+    }
+  }
+}
+
+function describePdf(doc: pdfService.PdfDocument, result: PdfData): void {
+  try {
+    const roots = doc.getRootBookmarks();
+    const queue = roots.slice(0, 48);
+    for (let i = 0; i < queue.length && i < 48; i++) {
+      const mark = queue[i];
+      try {
+        const n = mark.getDestInfo().pageIndex + 1;
+        const title = mark.getBookmarkInfo().title.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, 90);
+        if (Number.isInteger(n) && n > 0 && n <= result.count && title && !fileSecret(title)) {
+          result.outline.push(n + ' · ' + title);
+        }
+      } catch {}
+      try {
+        if (queue.length < 48) { queue.push(...mark.getChildren().slice(0, 48 - queue.length)); }
+      } catch {}
+    }
+  } catch {}
+}
+
+function pageObjects(page: pdfService.PdfPage, hasText: boolean): string {
+  try {
+    const objects = page.getGraphicsObjects();
+    if (!objects.length && !hasText && !page.getAnnotations().length) { return 'blank'; }
+    let paths = 0;
+    for (const obj of objects) {
+      if (obj.type === pdfService.GraphicsObjectType.OBJECT_IMAGE || obj.type === pdfService.GraphicsObjectType.OBJECT_FORM ||
+        obj.type === pdfService.GraphicsObjectType.OBJECT_SHADING) { return 'visual'; }
+      if (obj.type === pdfService.GraphicsObjectType.OBJECT_PATH && ++paths >= 8) { return 'visual'; }
+    }
+  } catch {}
+  return 'text';
 }
 
 async function readPdfText(page: pdfService.PdfPage, number: number, recognize: boolean): Promise<FilePage> {
@@ -144,6 +214,9 @@ async function readPdfText(page: pdfService.PdfPage, number: number, recognize: 
   if (deviceInfo.sdkApiVersion >= 23) {
     try { result.text = page.getTextContent().trim(); } catch {}
   }
+  const objects = pageObjects(page, !!result.text);
+  if (objects === 'blank') { result.source = 'blank'; return result; }
+  if (objects === 'visual' || /[∑∫∏√∂∇≤≥≈↔]|[a-zA-Z]\s*=\s*[a-zA-Z0-9(]/.test(result.text)) { result.source = 'visual'; }
   if (result.text.length > 100000) {
     result.text = result.text.slice(0, 100000);
     result.source = 'truncated';
@@ -153,10 +226,13 @@ async function readPdfText(page: pdfService.PdfPage, number: number, recognize: 
       result.source = 'scan';
       return result;
     }
-    const pixels = renderPdf(page, 1800);
     try {
-      // PDFKit may provide BGRA. OCR expects RGBA.
-      const jpeg = await packImage(pixels, 94);
+      const pixels = renderPdf(page, 1800);
+      let jpeg: ArrayBuffer;
+      try {
+        // Release the native page before decoding its normalized image for OCR.
+        jpeg = await packImage(pixels, 94);
+      } finally { await pixels.release(); }
       const recognized = (await processPicture(jpeg, 'ocr', 'full')).ocr;
       if (recognized) {
         result.text = recognized;
@@ -164,8 +240,8 @@ async function readPdfText(page: pdfService.PdfPage, number: number, recognize: 
       } else if (!result.text) {
         result.source = 'empty';
       }
-    } finally {
-      await pixels.release();
+    } catch {
+      if (!result.text) { result.source = 'empty'; }
     }
   }
   return result;
@@ -175,6 +251,7 @@ export async function processPdf(path: string, password: string, start: number, 
   action: string, cooperative: boolean = false): Promise<PdfData> {
   const result = new PdfData();
   if (!canIUse('SystemCapability.OfficeService.PDFService.Core')) {
+    if (!cooperative) { throw new Error('PDFKit unavailable in worker'); }
     result.issue = '当前设备不支持本地 PDF 处理。';
     return result;
   }
@@ -190,7 +267,11 @@ export async function processPdf(path: string, password: string, start: number, 
       result.issue = '文档为空或超过 10000 页。';
       return result;
     }
-    if (action === 'inspect') { return result; }
+    if (action === 'inspect') {
+      try { result.encrypted = !!password || doc.isEncrypted(path); } catch { result.encrypted = !!password; }
+      if (!result.encrypted) { describePdf(doc, result); }
+      return result;
+    }
     if (start < 1 || start > result.count || count < 1 || count > 32) {
       result.issue = '页码超出文档范围。';
       return result;
@@ -200,16 +281,23 @@ export async function processPdf(path: string, password: string, start: number, 
       if (cooperative && i !== start) {
         await new Promise<void>((resolve: () => void) => { setTimeout(resolve, 0); });
       }
-      const page = doc.getPage(i - 1);
+      let page: pdfService.PdfPage | undefined;
       try {
+        page = doc.getPage(i - 1);
         if (action === 'picture' || action === 'detail') {
           const pixels = renderPdf(page, action === 'detail' ? 2560 : 1600);
           try { result.picture = await imageUrl(pixels, true); } finally { await pixels.release(); }
           break;
         }
         result.pages.push(await readPdfText(page, i, action !== 'index'));
+      } catch {
+        if (action === 'picture' || action === 'detail') { throw new Error('本机无法渲染第 ' + i + ' 页。'); }
+        const failed = new FilePage();
+        failed.page = i;
+        failed.source = 'failed';
+        result.pages.push(failed);
       } finally {
-        page.release();
+        try { page?.release(); } catch {}
       }
     }
   } finally {

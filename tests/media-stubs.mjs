@@ -18,9 +18,9 @@ export function mediaKit(state, fs) {
       local(path);
       const fd = openSync(path,mode & fs.OpenMode.WRITE_ONLY ? 'w' : 'r');
       media.opened.push(path);
-      return { name:media.displayName??basename(path), fd };
+      return { get name(){if(media.noName)throw Error('not available');return media.displayName??basename(path)}, fd };
     },
-    async stat(fd) { return fstatSync(fd); },
+    async stat(fd) { return media.noStat?{size:0}:fstatSync(fd); },
     async read(fd,buffer) {
       const size = Math.min(media.readCap??Infinity,buffer.byteLength);
       return readSync(fd,new Uint8Array(buffer),0,size,null);
@@ -52,11 +52,17 @@ export function mediaKit(state, fs) {
       return 0;
     }
     getPageCount(){return media.pages?.length??1}
+    isEncrypted(){return !!media.encrypted || !!media.pwd}
+    getRootBookmarks(){return (media.bookmarks??[]).map(([title,page])=>({
+      getDestInfo:()=>({pageIndex:page-1}),getBookmarkInfo:()=>({title}),getChildren:()=>[]
+    }))}
     getPage(i) {
       media.pageCalls.push(i+1);
       if (i===media.badPage) throw new Error('private-path');
       return {
         getWidth:()=>600,getHeight:()=>800,
+        getAnnotations:()=>[],
+        getGraphicsObjects:()=> (media.objects?.[i]??[1]).map(type=>({type})),
         getTextContent:()=>media.pages?.[i]??'An example page with enough text.',
         getAreaPixelMap:(matrix,w,h)=>new PixelMap({width:w,height:h},'sheet'+(i+1)),
         release:()=>{media.releasedPages++}
@@ -71,14 +77,23 @@ export function mediaKit(state, fs) {
       return {
         getImageInfo:async()=>({size:{width:media.width,height:media.height}}),
         getImageProperty:async()=>media.orientation,
-        createPixelMap:async options=>{media.decoded.push(options);return new PixelMap(options.desiredSize,label)},
+        createPixelMap:async options=>{
+          media.decoded.push(options);
+          if(media.nativeOnly && options.desiredPixelFormat) throw Error('format unsupported');
+          return new PixelMap(options.desiredSize,label);
+        },
         release:async()=>{}
       };
     },
     createImagePacker:()=>({
+      async packing(p,options) { media.legacy=true;return this.packToData(p,options); },
       async packToData(p,options) {
         media.packed.push(options);
         if(media.packFail) throw new Error('image failed');
+        if(media.renderJpegs?.[p.label]){
+          const frame=media.renderJpegs[p.label];
+          return frame.buffer.slice(frame.byteOffset,frame.byteOffset+frame.byteLength);
+        }
         return new TextEncoder().encode('JPEG '+p.label+' '+JSON.stringify(p.transforms)).buffer;
       },async release(){}
     })
@@ -90,7 +105,7 @@ export function mediaKit(state, fs) {
       if (media.ocrFail) throw new Error('unavailable');
       return {value:media.ocrText??'本机识别的文字'};
     }},
-    pdfService:{PdfDocument,PdfMatrix:class{},ParseResult:{PARSE_SUCCESS:0,PARSE_ERROR_PASSWORD:3}},
+    pdfService:{PdfDocument,PdfMatrix:class{},GraphicsObjectType:{OBJECT_TEXT:1,OBJECT_IMAGE:3,OBJECT_PATH:2,OBJECT_SHADING:4,OBJECT_FORM:5},ParseResult:{PARSE_SUCCESS:0,PARSE_ERROR_PASSWORD:3}},
     picker:{DocumentSelectOptions:class{},DocumentViewPicker:class {async select(opts){media.lastDoc=opts;return media.docs;}}},
     photoAccessHelper:{PhotoSelectOptions:class{},PhotoViewMIMETypes:{IMAGE_TYPE:1},PhotoViewPicker:class {
       async select(opts){media.lastAlbum=opts;return {photoUris:media.album};}

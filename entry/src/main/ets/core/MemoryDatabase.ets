@@ -9,7 +9,7 @@ import { readMemory, ProfileStorage } from './MemoryStore';
 import { MemoryScope, Note, normalizedNote } from './MemoryPolicy';
 import { validConnectionId } from './CredentialStore';
 import { MemoryBook } from './MemoryBook';
-import { FILE_SCHEMA, FORGET_FILES } from './files/FileSchema';
+import { FILE_SCHEMA, FORGET_FILES, FILE_READING_SCHEMA } from './files/FileSchema';
 import { cloneRefs } from './files/FileTypes';
 import { TASK_SCHEMA } from './tasks/TaskSchema';
 import { restoreSearch } from './WebSearch';
@@ -52,7 +52,13 @@ export function memoryDay(time: number = Date.now()): string {
 function diskTurn(raw: Turn, old: boolean): Turn {
   const t = new Turn(raw.role, raw.content);
   t.at = old ? 0 : raw.at;
-  if (!old && raw.fileContext) { t.fileContext = true; }
+  if (!old && raw.fileContext) {
+    t.fileContext = true;
+    if (raw.role === 'assistant' && Array.isArray(raw.fileSources)) {
+      t.fileSources = raw.fileSources.filter((s: string): boolean => typeof s === 'string' && /^[a-f0-9-]{32,36}$/i.test(s)).slice(0, 10);
+    }
+    if (raw.fileAnchor?.id && raw.role === 'assistant') { t.fileAnchor = cloneRefs([raw.fileAnchor])[0]; }
+  }
   t.mode = old ? (raw.search ? 'search' : 'legacy') : raw.mode;
   if (!old && raw.files?.length && raw.role === 'user') {
     t.files = cloneRefs(raw.files);
@@ -305,7 +311,13 @@ export class MemoryDatabase implements ProfileStorage {
         this.put('fileSchema', '1');
       });
     }
-    if (this.value('fileSchema') !== '1') {
+    if (this.value('fileSchema') === '1') {
+      this.write(() => {
+        FILE_READING_SCHEMA.forEach((sql: string) => this.run(sql));
+        this.put('fileSchema', '2');
+      });
+    }
+    if (this.value('fileSchema') !== '2') {
       throw new Error('Unsupported file format');
     }
     // A process may have exited between chunk writes and publishing the draft reference.

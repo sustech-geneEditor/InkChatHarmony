@@ -1,9 +1,11 @@
 import { AttachmentSheet, FileStrip, FilePreview, PasswordSheet } from './AttachmentViews';
 import { FileResult, FileCard, FileMeta, FileRef, FileCitation, FilePoint, fileIssue, cloneRefs, isDocument, MAX_FILES } from '../core/files/FileTypes';
 import { sameRefs } from '../core/files/AttachmentStore';
-import { pickFiles, fromSelection, pastedPhoto, cameraPhoto } from '../core/files/FilePicker';
+import { ImportHandler } from '../core/files/AttachmentManager';
+import { pickFiles, pastedPhoto, cameraPhoto, legacyPreview, PhotoGrant } from '../core/files/FilePicker';
 import { ReadingPlan, planReading, readingEstimate, fullReading } from '../core/files/ReadingPlan';
-import { sentScope, fileTargets, continuesFileAnswer } from '../core/files/FileSession';
+import { FEATURE_LABELS } from '../core/files/FileWire';
+import { sentScope, fileTargets, relatedCards, continuesFileAnswer, followLabel, chooseFileFirst, followPosition } from '../core/files/FileSession';
 import { taskLabel } from '../core/tasks/TaskTypes';
 import { PetLayer, PetLayout } from './PetLayer';
 import { PetSettings } from './PetSettings';
@@ -52,6 +54,15 @@ struct Index {
   @State private panel: string = '';
   @State private draft: string = '';
   @State private fileCards: FileCard[] = [];
+  @State private searchAsk: string = '';
+  @State private searchTask: string = '';
+  @State private fileWeb: boolean = false;
+  @State private featureStates: string[] = [];
+  @State private featureError: string = '';
+  @State private fileHint: string = '';
+  @State private choosingFile: boolean = false;
+  private linkedFiles: FileCard[] = [];
+  private recentCards: FileCard[] = [];
   @State private priorFiles: FileCard[] = [];
   @State private preview: FileCard | undefined = undefined;
   @State private previewPoint: FilePoint = new FilePoint();
@@ -59,6 +70,9 @@ struct Index {
   @State private preparingFile: string = '';
   @State private passwordRetry: boolean = false;
   @State private bookStatus: string = '';
+  @State private bookPercent: number = 0;
+  @State private bookTitle: string = '';
+  private bookStep: string = '';
   @State private bookPaused: boolean = false;
   @State private bookWaiting: boolean = false;
   @State private bookPausing: boolean = false;
@@ -503,6 +517,11 @@ struct Index {
     if (kind === 'typing') {
       return;
     }
+    if (kind === 'draftRecovered' && event.thread === this.current && !this.draft && !this.fileCards.length) {
+      this.draft = this.tasks.state(this.current).draft;
+      this.refreshFiles();
+      return;
+    }
     if (kind === 'attachments') {
       if (event.thread === this.current) { this.refreshFiles(); }
       return;
@@ -574,6 +593,9 @@ struct Index {
     const state = this.tasks.state(this.current);
     const task = state.active;
     this.writing = !!task;
+    this.searchAsk = task?.consent && !task.consent.choice ? task.consent.query : '';
+    this.searchTask = task?.item.id ?? '';
+    if (reload) { this.fileWeb = this.tasks.allowsFileSearch(this.current); }
     this.canInterrupt = task?.began === true && !task.stopping;
     this.active = task?.runner;
     this.partial = task?.partial ?? '';
@@ -581,12 +603,35 @@ struct Index {
     this.searches = task?.searches.slice() ?? [];
     const job = task?.job ?? state.job;
     this.bookStatus = job?.progress() ?? '';
+    const step = job ? job.item.id + '/' + job.at : '';
+    if (step !== this.bookStep) {
+      this.bookStep = step;
+      this.bookPercent = job ? Math.floor(100 * job.at / Math.max(1, job.plan.batches.length)) : 0;
+      this.bookTitle = '';
+      if (job) {
+        const batch = job.plan.batches[job.at];
+        if (batch?.kind === 'read') {
+          try {
+            const meta = this.tasks.files?.meta(this.current, job.plan.files[batch.file].id);
+            if (meta) {
+              let chapter = '';
+              let page = 0;
+              for (const mark of meta.outline ?? []) {
+                const n = Number(mark.split(' · ')[0]);
+                if (n <= batch.first && n > page) { chapter = mark.slice(mark.indexOf(' · ') + 3); page = n; }
+              }
+              this.bookTitle = meta.name + (chapter ? ' · ' + chapter : (batch.label ? ' · ' + batch.label : ''));
+            }
+          } catch {}
+        } else { this.bookTitle = '汇总 ' + job.plan.files.length + ' 份文档'; }
+      }
+    }
     this.bookPaused = !!state.job;
     this.bookWaiting = !!state.job?.ready;
     this.bookPausing = !!task?.job?.pause;
     this.memoryProgress = task?.stage === 'suspended' ? '已暂停，等待回到前台' :
-      (task && ['photo', 'document', 'code', 'folder', 'files', 'scan'].includes(task.stage) ?
-        taskLabel(task.stage) + '…' : (task?.memoryStatus ?? ''));
+      (task && ['photo', 'document', 'code', 'folder', 'files', 'scan', 'paging', 'table', 'granted'].includes(task.stage) ?
+        (task.fileProgress || taskLabel(task.stage) + '…') : (task?.memoryStatus ?? ''));
     if (!task) {
       this.showQueries = false;
     }
@@ -726,6 +771,8 @@ struct Index {
 
   private onDraft(value: string): void {
     this.draft = value;
+    this.tasks.state(this.current).editing = value;
+    this.linkDraft();
     clearTimeout(this.draftTimer);
     this.draftTimer = setTimeout(() => { this.tasks.draft(this.current, this.draft); }, 450);
     if (value) {
@@ -808,6 +855,7 @@ struct Index {
     this.notePreview = '';
     this.noteWarning = '';
     this.priorFiles = [];
+    this.choosingFile = false;
     this.inputKey = '';
     this.sourceList = new SearchInfo();
     this.allowSaved = false;
@@ -846,6 +894,7 @@ struct Index {
     }
     const selected = this.tasks.state(this.current);
     this.draft = selected.editing ?? selected.draft;
+    this.linkDraft();
     if (item.base !== this.config.base) {
       this.notice = '此对话属于另一个接口。请切回原地址，或新建对话。';
     }
@@ -1260,7 +1309,7 @@ struct Index {
       this.apiKey = remember ? '' : nextKey;
       this.sessionMatch.set(this.apiKey);
       this.tasks.connect(config, nextId, this.apiKey, disruptive, !freshIdentity);
-      this.tasks.capabilities.clear();
+      this.linkDraft();
       this.tasks.webPaused = false;
       this.tasks.memoryPaused = false;
       if (freshIdentity && this.database) {
@@ -1510,6 +1559,7 @@ struct Index {
     clearTimeout(this.draftTimer);
     this.cancelFileOperation();
     this.tasks.draft(this.current, '');
+    this.tasks.imports.clear(this.current);
     if (this.fileCards.length) { this.tasks.draftFiles(this.current, []); }
     this.temporary = true;
     this.current = TEMPORARY_ID;
@@ -1999,8 +2049,60 @@ struct Index {
 
   private refreshFiles(): void {
     const refs = this.tasks.state(this.current).files;
-    this.fileCards = this.cardsFor(refs);
-    if (refs.length !== this.fileCards.length) { this.notice = '部分附件已不可用，请重新选择。'; }
+    const ready = this.cardsFor(refs);
+    this.fileCards = this.tasks.imports.cards(this.current, ready);
+    this.recentCards = this.turns.length ? this.priorCards() : [];
+    this.linkDraft();
+    if (refs.length !== ready.length) { this.notice = '部分附件已不可用，请重新选择。'; }
+  }
+
+  private linkDraft(): void {
+    this.fileHint = '';
+    this.linkedFiles = [];
+    if (this.fileCards.length) {
+      const complete = fullReading(this.draft);
+      const next = this.fileCards.map((c: FileCard): FileCard => {
+        const native = !complete && this.tasks.capabilities.nativePdf(this.config, c, this.draft);
+        if (native === c.nativePdf) { return c; }
+        const changed = new FileCard(c.meta, c.ref);
+        changed.status = c.status;
+        changed.error = c.error;
+        changed.nativePdf = native;
+        return changed;
+      });
+      if (next.some((c: FileCard, index: number): boolean => c.nativePdf !== this.fileCards[index].nativePdf)) {
+        this.fileCards = next;
+      }
+    }
+    if (this.fileCards.length || !this.recentCards.length || this.tasks.state(this.current).ignoreFiles) { return; }
+    const scope = sentScope(this.turns.concat([new Turn('user', this.draft)]));
+    const targets = fileTargets(this.recentCards, scope, this.draft);
+    if (!targets.length && (continuesFileAnswer(scope, this.draft) || (!this.draft.trim() && scope.previous))) {
+      this.linkedFiles = relatedCards(this.recentCards, scope);
+    } else {
+      this.linkedFiles = targets;
+    }
+    this.fileHint = followLabel(this.linkedFiles, scope, this.draft);
+  }
+
+  private unlinkDraft(): void {
+    this.tasks.state(this.current).ignoreFiles = true;
+    this.linkDraft();
+  }
+
+  private choosePrior(cards: FileCard[]): void {
+    this.choosingFile = true;
+    this.priorFiles = cards;
+    this.openPanel('attachments');
+  }
+
+  private inspectLink(): void {
+    if (this.linkedFiles.length > 1) { this.choosePrior(this.linkedFiles); return; }
+    const card = this.linkedFiles[0];
+    if (!card) { return; }
+    const ref = cloneRefs([card.ref])[0];
+    ref.focus = followPosition(card, sentScope(this.turns.concat([new Turn('user', this.draft)])), this.draft);
+    this.previewFile(ref);
   }
 
   private priorCards(): FileCard[] {
@@ -2011,6 +2113,39 @@ struct Index {
     try { return this.tasks.files?.thumbnail(this.current, id) ?? ''; } catch { return ''; }
   }
 
+  private consentChoice(choice: string): void {
+    if (!this.tasks.answerSearch(this.current, this.searchTask, this.searchAsk, choice)) {
+      this.notice = '授权状态已变更或无法保存，请检查后重试。';
+    }
+    this.fileWeb = this.tasks.allowsFileSearch(this.current);
+  }
+
+  private fileSettings(): void {
+    this.featureStates = this.tasks.capabilities.values(this.config);
+    this.featureError = '';
+    this.openPanel('fileCapabilities');
+  }
+
+  private changeFeature(index: number, value: string): void {
+    const states = this.featureStates.slice();
+    states[index] = value;
+    this.featureStates = states;
+  }
+
+  private saveFeatures(): void {
+    if (!this.tasks.capabilities.configure(this.config, this.featureStates)) {
+      this.featureError = '设置保存失败，请检查当前账号和本机存储。';
+      return;
+    }
+    this.refreshFiles();
+    this.closePanel();
+  }
+
+  private revokeFileWeb(): void {
+    if (this.tasks.revokeFileSearch(this.current)) { this.fileWeb = false; }
+    else { this.notice = '暂时无法保存授权设置，请重试。'; }
+  }
+
   private attachMenu(): void {
     if (this.preparingFile || this.vaultBusy) { return; }
     if (!this.database || !this.tasks.reader) { this.notice = '本机加密存档不可用，暂时无法添加文件。'; return; }
@@ -2019,6 +2154,7 @@ struct Index {
       this.formError = '请先设置模型连接，以便把附件保存在正确的账号空间。';
       return;
     }
+    this.fileWeb = this.tasks.allowsFileSearch(this.current);
     this.priorFiles = this.priorCards().filter((card: FileCard): boolean =>
       !this.fileCards.some((draft: FileCard): boolean => draft.meta.id === card.meta.id));
     this.openPanel('attachments');
@@ -2071,36 +2207,62 @@ struct Index {
     return live() && !reader.locked(meta);
   }
 
-  private async importFile(file: FileResult, live: () => boolean): Promise<void> {
-    const reader = this.tasks.reader;
-    if (!reader || !live()) { return; }
-    // A picker grant is never published to the archive until the same session can check the file.
-    if (!this.connectionId && !this.apiKey) {
-      this.settings();
-      this.formError = '离开前台后密钥已清除。请重新输入原密钥，继续把附件加到当前草稿。';
-      const allowed = await new Promise<boolean>((resolve: (value: boolean) => void) => { this.fileReconnect = resolve; });
-      if (!live()) { return; }
-      if (!allowed) { this.cancelFileOperation(); return; }
-    }
-    let password = '';
-    for (;;) {
-      try {
-        await reader.inspect(file, password);
-        break;
-      } catch (error) {
-        if (!live()) { return; }
-        if ((error as Error).message !== 'PDF_PASSWORD') { throw error as Error; }
-        password = await this.password(!!password);
-        if (!password || !live()) { return; }
+  private importHandler(id: string, prompt: boolean = true): ImportHandler {
+    const owner = this.database?.space;
+    return async (file: FileResult, valid: () => boolean, position: () => number, notify: (status: string) => void): Promise<void> => {
+      const reader = this.tasks.reader;
+      const live = (): boolean => valid() && owner === this.database?.space && !this.tasks.background.locked;
+      if (!reader || !live()) { throw new Error('本次导入已过期，请重选。'); }
+      if (!this.connectionId && !this.apiKey) {
+        if (this.current !== id || this.disposed) { throw new Error('请回到原对话重新连接。'); }
+        this.settings();
+        this.formError = '离开前台后密钥已清除。请重新输入原密钥，继续添加附件。';
+        const allowed = await new Promise<boolean>((resolve: (value: boolean) => void) => { this.fileReconnect = resolve; });
+        if (!allowed || !live()) {
+          if (live()) { this.tasks.imports.clear(id); this.refreshFiles(); }
+          return;
+        }
       }
-    }
-    password = '';
-    if (!live()) { reader.forget(file.meta.id); return; }
+      let password = '';
+      try {
+        for (;;) {
+          try {
+            await reader.inspect(file, password);
+            break;
+          } catch (error) {
+            if ((error as Error).message !== 'PDF_PASSWORD' || !prompt || !live() || this.disposed ||
+              this.current !== id || this.hidden || !!this.panel) { throw error as Error; }
+            notify('password');
+            password = await this.password(!!password);
+            if (!password || !live()) { throw new Error('PDF_PASSWORD'); }
+            notify('inspecting');
+          }
+        }
+        password = '';
+        if (!live()) { reader.forget(file.meta.id); return; }
+        await this.tasks.addFile(id, file, live, position);
+      } catch (error) {
+        reader.forget(file.meta.id);
+        throw error as Error;
+      }
+    };
+  }
+
+  private async retryImport(id: string, replace: boolean): Promise<void> {
+    const thread = this.current;
+    const owner = this.database?.space;
     try {
-      await this.tasks.addFile(this.current, file, live);
+      let uri = '';
+      if (replace) {
+        const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+        const picked = await pickFiles(context, false, 1);
+        if (!picked.length || this.disposed || thread !== this.current || owner !== this.database?.space ||
+          this.tasks.background.locked) { return; }
+        uri = picked[0];
+      }
+      await this.tasks.imports.retry(thread, id, this.importHandler(thread), uri);
     } catch (error) {
-      reader.forget(file.meta.id);
-      throw error as Error;
+      if (thread === this.current) { this.notice = fileIssue(error as Error); }
     }
   }
 
@@ -2113,33 +2275,29 @@ struct Index {
     const live = (): boolean => !this.disposed && epoch === this.pickEpoch && id === this.current &&
       owner === this.database?.space && !this.tasks.background.locked;
     const remaining = MAX_FILES - this.fileCards.length;
+    let data: PhotoGrant | undefined;
     this.preparingFile = '正在准备附件…';
     this.notice = '';
     try {
-      if (!remaining) { throw new Error('每条消息最多添加 10 个附件。'); }
-      // PasteButton grants access only during this user action. Start the read before any awaits.
+      if (remaining < 1) { throw new Error('每条消息最多添加 10 个附件。'); }
       const paste = action === 'paste' ? pastedPhoto() : undefined;
       this.closePanel();
-      if (paste) {
-        await this.importFile(await paste, live);
-      } else if (action === 'camera') {
-        const file = await cameraPhoto(context);
-        if (file) { await this.importFile(file, live); }
-      } else {
-        const photo = action === 'album';
-        const uris = await pickFiles(context, photo, remaining);
-        for (let i = 0; i < uris.length && live(); i++) {
-          this.preparingFile = '本机处理中 · ' + (i + 1) + ' / ' + uris.length;
-          try {
-            await this.importFile(await fromSelection(uris[i], photo), live);
-          } catch (error) {
-            if (live()) { this.notice = fileIssue(error as Error); }
-          }
-        }
+      const photo = action === 'album';
+      data = paste ? await paste : (action === 'camera' ? await cameraPhoto(context) : undefined);
+      if ((action === 'camera' && !data) || !live()) { return; }
+      const uris: string[] = data ? [] : await pickFiles(context, photo, remaining);
+      if (!live() || (!data && !uris.length)) { return; }
+      if (!photo && uris.length === 1 && await legacyPreview(context, uris[0])) {
+        this.notice = '旧版文件仅供预览。请转换为新版 Office 或 PDF 后分析。';
+        return;
       }
+      if (!live()) { return; }
+      this.preparingFile = '';
+      await this.tasks.imports.add(id, this.fileCards.length, uris, photo || !!data, this.importHandler(id, uris.length <= 1), data);
     } catch (error) {
       if (live() && (error as BusinessError).code !== 13900042) { this.notice = fileIssue(error as Error); }
     } finally {
+      if (data) { await data.cancel(); }
       if (this.panel === 'attachments' && live()) { this.closePanel(); }
       if (epoch === this.pickEpoch) { this.preparingFile = ''; this.refreshFiles(); }
     }
@@ -2158,12 +2316,15 @@ struct Index {
   }
 
   private reuseFile(ref: FileRef): void {
+    if (this.fileCards.length >= MAX_FILES) { this.closePanel(); this.notice = '每条消息最多添加 10 个附件。'; return; }
     const refs = this.tasks.state(this.current).files;
     this.setDraftFiles(refs.concat([ref]));
     this.closePanel();
   }
 
   private removeFile(id: string): void {
+    const position = this.fileCards.findIndex((c: FileCard): boolean => c.meta.id === id);
+    if (position < 0 || this.tasks.imports.remove(this.current, id, position)) { return; }
     const refs = this.tasks.state(this.current).files.filter((r: FileRef): boolean => r.id !== id);
     this.setDraftFiles(refs);
   }
@@ -2176,8 +2337,12 @@ struct Index {
     try {
       const meta = this.tasks.files.meta(id, ref.id);
       if (!await this.unlockFile(meta, live) || !live()) { return; }
-      this.previewIndex = draft ? this.fileCards.findIndex((c: FileCard): boolean => c.ref.id === ref.id) : -1;
+      this.previewIndex = draft ? this.tasks.state(id).files.findIndex((c: FileRef): boolean => c.id === ref.id) : -1;
       this.preview = new FileCard(meta, ref);
+      if (!point.page && !point.first && meta.kind !== 'image') {
+        const position = ref.focus || this.tasks.files.position(id, meta.id);
+        if (meta.kind === 'pdf') { point.page = position; } else { point.first = position; point.last = position; }
+      }
       this.previewPoint = point;
       this.openPanel('preview');
     } catch (error) {
@@ -2191,11 +2356,30 @@ struct Index {
     else { this.notice = '原附件不可用。'; }
   }
 
+  private askAt(value: number): void {
+    if (!this.preview || value < 1) { return; }
+    const refs = cloneRefs(this.tasks.state(this.current).files);
+    let ref = refs.find((r: FileRef): boolean => r.id === this.preview?.ref.id);
+    if (!ref) { ref = cloneRefs([this.preview.ref])[0]; refs.push(ref); }
+    ref.focus = value;
+    ref.pagesOnly = true;
+    if (this.setDraftFiles(refs)) { this.closePanel(); }
+  }
+
   private fileAction(action: string): void {
     if (!this.preview) { return; }
     if (action === 'reuse') { this.reuseFile(this.preview.ref); return; }
     const refs = cloneRefs(this.tasks.state(this.current).files);
-    const at = this.previewIndex;
+    const at = this.previewIndex < 0 ? -1 : refs.findIndex((r: FileRef): boolean => r.id === this.preview?.ref.id);
+    if (this.previewIndex >= 0 && at < 0) { return; }
+    if (action === 'nextImage' || action === 'previousImage') {
+      const group = at < 0 ? sentScope(this.turns).refs : refs;
+      const images = this.cardsFor(group).filter((card: FileCard): boolean => card.meta.kind === 'image');
+      const current = images.findIndex((card: FileCard): boolean => card.ref.id === this.preview?.ref.id);
+      const other = images[current + (action === 'nextImage' ? 1 : -1)];
+      if (current >= 0 && other) { this.previewFile(other.ref, at >= 0); }
+      return;
+    }
     const ref = refs[at];
     if (!ref || ref.id !== this.preview.ref.id) { return; }
     let next = at;
@@ -2204,6 +2388,13 @@ struct Index {
       if (next < 0 || next >= refs.length) { return; }
       refs.splice(at, 1);
       refs.splice(next, 0, ref);
+    } else if (action === 'resetFocus') {
+      ref.focus = 0;
+    } else if (action === 'pagesOnly') {
+      ref.pagesOnly = !ref.pagesOnly;
+    } else if (action === 'auto') {
+      ref.detail = false;
+      ref.ocr = false;
     } else if (action === 'ocr') {
       ref.ocr = !ref.ocr;
       if (ref.ocr) { ref.detail = false; }
@@ -2262,6 +2453,10 @@ struct Index {
   }
 
   private async submit(picked: string = '', interrupt: boolean = false, approved?: ReadingPlan, textOnly: boolean = false): Promise<void> {
+    if (this.tasks.imports.blocked(this.current)) {
+      this.notice = '请等附件就绪，重试或移除出错的项目。';
+      return;
+    }
     const files = cloneRefs(this.tasks.state(this.current).files);
     const withFiles = files.length > 0;
     if (this.writing && !this.draft.trim() && !withFiles) {
@@ -2285,10 +2480,12 @@ struct Index {
     const original = this.draft;
     const stamp = this.pickEpoch;
     const live = (): boolean => epoch === this.lifecycle && !this.hidden && !this.disposed && this.current === origin &&
-      this.draft === original && stamp === this.pickEpoch && sameRefs(files, this.tasks.state(origin).files);
-    const prior = withFiles ? this.fileCards : this.priorCards();
+      this.draft === original && stamp === this.pickEpoch && !this.tasks.imports.blocked(origin) && sameRefs(files, this.tasks.state(origin).files);
+    const ignored = !withFiles && this.tasks.state(origin).ignoreFiles;
+    const prior = withFiles ? this.fileCards : (ignored ? [] : this.priorCards());
     const scope = sentScope(this.turns.concat([new Turn('user', original)]));
     const selected = withFiles ? prior : fileTargets(prior, scope, original);
+    if (!withFiles && chooseFileFirst(selected, original)) { this.choosePrior(selected); return; }
     const related = withFiles || !!selected.length || (!!prior.length && continuesFileAnswer(scope, original));
     if (withFiles && prior.length !== files.length) { this.notice = '附件已失效，请重新选择。'; return; }
     if (related && this.tasks.reader) {
@@ -2299,7 +2496,7 @@ struct Index {
         }
         if (!live()) { return; }
         if (!textOnly && this.tasks.capabilities.imageState(this.config) === 'rejected' &&
-          selected.some((c: FileCard): boolean => (c.meta.kind === 'image' || c.meta.kind === 'pdf') && !c.ref.ocr)) {
+          selected.some((c: FileCard): boolean => (c.meta.kind === 'image' || (c.meta.kind === 'pdf' && !c.nativePdf)) && !c.ref.ocr)) {
           this.getUIContext().showAlertDialog({
             title: '仅发送识别文字？', message: '此模型之前拒绝过含图片的请求。文字识别可能遗漏颜色、图表和公式。也可以返回更换模型。',
             primaryButton: { value: '取消', action: () => {} },
@@ -2318,7 +2515,7 @@ struct Index {
           const plan = await planReading(this.tasks.reader, origin, refs, live,
             (s: string) => { if (live()) { this.preparingFile = s; } });
           if (!live()) { return; }
-          if (plan.batches.length > 1) {
+          if (plan.batches.length) {
             this.getUIContext().showAlertDialog({
               title: '开始全文阅读？', message: readingEstimate(plan),
               primaryButton: { value: '暂不阅读', action: () => {} },
@@ -2383,12 +2580,13 @@ struct Index {
       return;
     }
     const permission = webPermission(message);
-    const enabled = this.config.responses && this.config.autoWeb !== false && !this.webPaused;
+    const enabled = this.config.responses && this.config.autoWeb !== false && !this.webPaused &&
+      (!related || !this.tasks.capabilities.localOnly(this.config));
     const webCapable = enabled && permission !== 'blocked' && (!this.temporary || permission === 'explicit') &&
       cmd.action === 'chat' && message === this.draft.trim() && (!message || this.ordinaryOnce !== message);
     if (permission === 'explicit' && !enabled && this.ordinaryOnce !== message && cmd.action === 'chat') {
       this.notice = this.webPaused ? '服务拒绝过搜索请求，可保存连接设置后再试。' :
-        (this.config.responses ? '自动联网搜索已关闭。可在「模型与连接」中开启。' : '此连接不支持搜索，需使用 Responses。');
+        (this.config.responses ? (related && this.tasks.capabilities.localOnly(this.config) ? '当前模型已关闭函数调用，无法联网。' : '自动联网搜索已关闭。可在「模型与连接」中开启。') : '此连接不支持搜索，需使用 Responses。');
       this.ordinaryOnce = message;
       this.notice += ' 再点发送将不联网。';
       return;
@@ -2399,6 +2597,11 @@ struct Index {
     const q = new QueueMessage();
     q.text = message;
     q.files = files;
+    q.ignoreFiles = ignored;
+    if (withFiles && !approved && !textOnly) {
+      q.nativePdfs = prior.filter((card: FileCard): boolean => card.nativePdf &&
+        this.tasks.capabilities.nativePdf(this.config, card, message)).map((card: FileCard): string => card.ref.id);
+    }
     q.reading = approved;
     q.textOnlyFiles = textOnly;
     q.thread = this.current || new Thread().id;
@@ -2417,6 +2620,7 @@ struct Index {
     clearTimeout(this.draftTimer);
     this.current = q.thread;
     this.fileCards = [];
+    this.fileHint = '';
     this.tasks.view(this.current, !this.panel);
     this.draft = '';
     this.notice = '';
@@ -2426,6 +2630,7 @@ struct Index {
       const queued = this.tasks.enqueue(q, interrupt, key, !origin);
       key = '';
       await queued;
+      this.tasks.state(q.thread).ignoreFiles = false;
       if (!this.temporary && this.current === q.thread) {
         this.database?.resume(q.thread);
       }
@@ -2712,20 +2917,44 @@ struct Index {
         Button('↓  返回最新消息').height(36).fontSize(13).fontColor($r('app.color.ink'))
           .backgroundColor($r('app.color.surface')).onClick(() => this.bottom(true))
       }
+      if (this.searchAsk) {
+        Column({ space: 8 }) {
+          Text('想上网核实一下').fontSize(16).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink')).width('100%')
+          Text('只向搜索服务发送以下检索词').fontSize(12).fontColor($r('app.color.secondary')).width('100%')
+          Text(this.searchAsk).fontSize(15).fontColor($r('app.color.source')).width('100%')
+          Row({ space: 8 }) {
+            Button('查一下').height(38).layoutWeight(1).fontSize(14).backgroundColor($r('app.color.ink'))
+              .fontColor($r('app.color.launch_background')).onClick(() => this.consentChoice('once'))
+            Button('本聊天都允许').height(38).layoutWeight(1.5).fontSize(14).backgroundColor($r('app.color.launch_background'))
+              .fontColor($r('app.color.source')).onClick(() => this.consentChoice('chat'))
+          }.width('100%')
+          Button('只根据文件回答').height(34).fontSize(14).fontColor($r('app.color.secondary'))
+            .backgroundColor(Color.Transparent).onClick(() => this.consentChoice('deny'))
+        }.width('100%').padding(12).borderRadius(18).backgroundColor($r('app.color.surface'))
+      }
       if (this.bookStatus) {
-        Row({ space: 6 }) {
-          Text(this.bookWaiting ? '阅读排队中' : (this.bookPausing ? '本批完成后暂停' : this.bookStatus))
-            .fontSize(12).fontColor($r('app.color.source')).layoutWeight(1).maxLines(2)
-          if (this.bookPaused && !this.bookWaiting) {
-            Button('继续阅读').height(36).fontSize(13).fontColor($r('app.color.source')).backgroundColor(Color.Transparent)
-              .onClick(() => { this.continueBook(); })
-          } else {
-            Button('暂停').height(36).fontSize(13).fontColor($r('app.color.source')).backgroundColor(Color.Transparent)
-              .enabled(!this.bookPausing).onClick(() => this.tasks.pauseReading(this.current))
-          }
-          Button('停止').height(36).fontSize(13).fontColor($r('app.color.warning')).backgroundColor(Color.Transparent)
-            .onClick(() => this.tasks.stopReading(this.current))
-        }.width('100%').padding({ left: 10 }).borderRadius(15).backgroundColor($r('app.color.surface'))
+        Column({ space: 4 }) {
+          Row({ space: 6 }) {
+            Text(this.bookTitle || '全文阅读').fontSize(13).fontColor($r('app.color.ink')).layoutWeight(1)
+              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+            Text(this.bookPercent + '%').fontSize(12).fontColor($r('app.color.source'))
+          }.width('100%')
+          Progress({ value: this.bookPercent, total: 100, type: ProgressType.Linear }).width('100%')
+            .color($r('app.color.source')).backgroundColor($r('app.color.launch_background'))
+          Row({ space: 3 }) {
+            Text(this.bookWaiting ? '阅读排队中' : (this.bookPausing ? '本批完成后暂停' : this.bookStatus))
+              .fontSize(12).fontColor($r('app.color.source')).layoutWeight(1).maxLines(3)
+            if (this.bookPaused && !this.bookWaiting) {
+              Button('继续阅读').height(36).fontSize(13).fontColor($r('app.color.source')).backgroundColor(Color.Transparent)
+                .onClick(() => { this.continueBook(); })
+            } else {
+              Button('暂停').height(36).fontSize(13).fontColor($r('app.color.source')).backgroundColor(Color.Transparent)
+                .enabled(!this.bookPausing).onClick(() => this.tasks.pauseReading(this.current))
+            }
+            Button('停止').height(36).fontSize(13).fontColor($r('app.color.warning')).backgroundColor(Color.Transparent)
+              .onClick(() => this.tasks.stopReading(this.current))
+          }.width('100%')
+        }.width('100%').padding({ top: 9, left: 12, right: 12, bottom: 4 }).borderRadius(15).backgroundColor($r('app.color.surface'))
       }
       if (this.queue.length || this.unknown >= 0) {
         Row({ space: 10 }) {
@@ -2758,14 +2987,25 @@ struct Index {
             .height(36).fontSize(14).onClick(() => this.cancelFileOperation())
         }.width('100%').padding({ left: 10 })
       }
+      if (this.fileHint && !this.fileCards.length) {
+        Row({ space: 6 }) {
+          Image($r('app.media.folder')).width(16).height(16).fillColor($r('app.color.source'))
+          Text(this.fileHint).fontSize(13).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+            .fontColor($r('app.color.source')).layoutWeight(1).onClick(() => this.inspectLink())
+          Button('×').accessibilityText('取消本轮附件关联').fontSize(20).width(36).height(36)
+            .fontColor($r('app.color.secondary')).backgroundColor(Color.Transparent).onClick(() => this.unlinkDraft())
+        }.width('100%').padding({ left: 16, right: 8 })
+      }
       if (this.fileCards.length) {
         FileStrip({ cards: this.fileCards, removable: true, disabled: !!this.preparingFile,
           thumbnail: (id: string): string => this.fileThumb(id),
           onPreview: (ref: FileRef) => { this.previewFile(ref, true); },
+          onRetry: (id: string, replace: boolean) => { this.retryImport(id, replace); },
           onRemove: (id: string) => this.removeFile(id) })
       }
       Composer({ text: this.draft, writing: this.writing, canInterrupt: this.canInterrupt, haptics: this.haptics,
-        count: this.fileCards.length, busy: !!this.preparingFile, onAddFiles: () => this.attachMenu(),
+        count: this.fileCards.length, busy: !!this.preparingFile,
+        pending: this.fileCards.some((card: FileCard): boolean => card.status !== 'ready'), onAddFiles: () => this.attachMenu(),
         onDraft: (value: string) => this.onDraft(value),
         onSend: (interrupt: boolean) => { this.submit('', interrupt); },
         onStop: () => this.tasks.stop(this.current)
@@ -3092,13 +3332,51 @@ struct Index {
       if (this.petReady && this.petFits && this.petPrefs.enabled && !this.panel) {
         PetLayer({ controller: this.tasks.pet, field: this.petField, petSize: this.petPrefs.size, onEnvelope: () => this.envelope() })
       }
-      if (this.panel === 'attachments') {
-        AttachmentSheet({ prior: this.priorFiles, temporary: this.temporary, onClose: () => this.closePanel(),
+      if (this.panel === 'fileCapabilities') {
+        Stack({ alignContent: Alignment.Bottom }) {
+          Row().width('100%').height('100%').backgroundColor('#66000000').onClick(() => this.closePanel())
+          Scroll() {
+            Column({ space: 14 }) {
+              Row() {
+                Text('当前模型的附件能力').fontSize(20).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
+                Blank()
+                Button('保存').fontSize(15).fontColor($r('app.color.source')).backgroundColor(Color.Transparent)
+                  .onClick(() => this.saveFeatures())
+              }.width('100%')
+              Text(this.config.model + (this.config.responses ? ' · Responses' : ' · Chat Completions'))
+                .fontColor($r('app.color.secondary')).fontSize(14).width('100%')
+              ForEach(FEATURE_LABELS, (label: string, index: number) => {
+                Row({ space: 3 }) {
+                  Text(label).fontSize(14).fontColor($r('app.color.ink')).layoutWeight(1)
+                  ForEach(['unknown', 'accepted', 'rejected'], (value: string) => {
+                    Button(value === 'unknown' ? '未知' : (value === 'accepted' ? '支持' : '不支持'))
+                      .height(36).padding({ left: 9, right: 9 }).fontSize(13)
+                      .fontColor(this.featureStates[index] === value ? $r('app.color.launch_background') : $r('app.color.secondary'))
+                      .backgroundColor(this.featureStates[index] === value ? $r('app.color.ink') : $r('app.color.surface'))
+                      .onClick(() => this.changeFeature(index, value))
+                  }, (value: string): string => index + value)
+                }.width('100%')
+              }, (label: string): string => label)
+              Text('仅针对当前账号、接口、协议和模型。不发送测试请求。确认支持原生 PDF 后，符合条件的短文档会标记整份发送，可在预览中改为按页。文件引用仅记录兼容性，不会自动上传。')
+                .fontSize(13).lineHeight(20).fontColor($r('app.color.secondary')).width('100%')
+              if (this.featureError) { Text(this.featureError).fontColor($r('app.color.warning')).fontSize(13) }
+              Button('取消').fontSize(14).backgroundColor(Color.Transparent).fontColor($r('app.color.secondary'))
+                .onClick(() => this.closePanel())
+            }.width('100%').padding(18)
+          }.constraintSize({ maxHeight: '85%' }).width('100%').backgroundColor($r('app.color.launch_background'))
+            .borderRadius({ topLeft: 26, topRight: 26 })
+        }.width('100%').height('100%')
+      } else if (this.panel === 'attachments') {
+        AttachmentSheet({ prior: this.priorFiles, choosing: this.choosingFile, fileWeb: this.fileWeb,
+          onRevoke: () => this.revokeFileWeb(), onSettings: () => this.fileSettings(), temporary: this.temporary, onClose: () => this.closePanel(),
           onChoose: (action: string) => { this.selectFiles(action); }, onReuse: (ref: FileRef) => this.reuseFile(ref) })
       } else if (this.panel === 'preview' && this.preview) {
-        FilePreview({ reader: this.tasks.reader, card: this.preview, thread: this.current, point: this.previewPoint,
-          draft: this.previewIndex >= 0, index: this.previewIndex, count: this.fileCards.length,
+        ForEach([this.preview], (file: FileCard) => {
+        FilePreview({ reader: this.tasks.reader, card: file, thread: this.current, point: this.previewPoint,
+          onAsk: (value: number) => this.askAt(value),
+          draft: this.previewIndex >= 0, index: this.previewIndex, count: this.tasks.state(this.current).files.length,
           onAction: (action: string) => this.fileAction(action), onClose: () => this.closePanel() })
+        }, (file: FileCard): string => file.meta.id + JSON.stringify(file.ref) + this.previewIndex)
       } else if (this.panel === 'password') {
         PasswordSheet({ retry: this.passwordRetry, onAnswer: (password: string) => this.answerPassword(password) })
       } else if (this.panel === 'fileNote') {

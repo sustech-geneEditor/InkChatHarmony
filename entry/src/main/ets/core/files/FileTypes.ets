@@ -12,6 +12,8 @@ export class FileRef {
   id: string = '';
   detail: boolean = false;
   ocr: boolean = false;
+  focus: number = 0;
+  pagesOnly: boolean = false;
   constructor(id: string = '', detail: boolean = false, ocr: boolean = false) {
     this.id = id;
     this.detail = detail;
@@ -20,6 +22,16 @@ export class FileRef {
 }
 
 // The UI and job journal hold only handles. No paths, passwords, file bytes or data URLs.
+export class SheetInfo {
+  name: string = '';
+  first: number = 1;
+  last: number = 0;
+  columns: number = 0;
+  rows: number = 0;
+  start: number = 1;
+  end: number = 0;
+}
+
 export class FileMeta {
   id: string = util.generateRandomUUID(true);
   kind: string = '';
@@ -31,9 +43,17 @@ export class FileMeta {
   height: number = 0;
   encoding: string = '';
   protectedPdf: boolean = false;
+  encrypted?: boolean;
+  outline?: string[];
+  previewIssue?: string;
+  warning?: string;
+  sheets?: SheetInfo[];
 }
 
 export class FileCard {
+  status: string = 'ready';
+  error: string = '';
+  nativePdf: boolean = false;
   meta: FileMeta;
   ref: FileRef;
   constructor(meta: FileMeta, ref: FileRef) {
@@ -64,7 +84,14 @@ export class FileCitation extends FilePoint {
   end: number = 0;
 }
 
+// Ephemeral wire parts. Never serialize these fields in a turn, queue, or reading job.
+export interface NativeDocument {
+  filename: string;
+  file_data: string;
+}
+
 export class FilePacket {
+  pdfs: NativeDocument[] = [];
   text: string = '';
   images: string[] = [];
 }
@@ -78,6 +105,9 @@ export class FileResult {
 
 export function fileTitle(kind: string): string {
   if (kind === 'pdf') { return 'PDF'; }
+  if (kind === 'word') { return 'Word'; }
+  if (kind === 'slides') { return 'PPT'; }
+  if (kind === 'sheet') { return '表格'; }
   if (kind === 'image') { return '图片'; }
   return kind === 'code' ? '代码' : '文本';
 }
@@ -87,6 +117,9 @@ export function fileSize(n: number): string {
 }
 
 export function fileLabel(meta: FileMeta): string {
+  if (meta.kind === 'word') { return 'Word · ' + meta.lines + ' 段 · ' + fileSize(meta.size); }
+  if (meta.kind === 'slides') { return 'PPT · ' + meta.lines + ' 张 · ' + fileSize(meta.size); }
+  if (meta.kind === 'sheet') { return (meta.sheets?.length ?? 0) + ' 个工作表 · ' + fileSize(meta.size); }
   const extra = meta.kind === 'pdf' ? meta.pages + ' 页' :
     (meta.kind === 'image' ? meta.width + ' × ' + meta.height : meta.lines + ' 行');
   return fileTitle(meta.kind) + ' · ' + extra + ' · ' + fileSize(meta.size);
@@ -101,6 +134,9 @@ export function fileName(input: string): string {
 export function fileKind(name: string): string {
   const lower = name.toLowerCase();
   if (/\.(?:jpe?g|png|webp|heif|heic|bmp|gif)$/.test(lower)) { return 'image'; }
+  if (lower.endsWith('.docx')) { return 'word'; }
+  if (lower.endsWith('.pptx')) { return 'slides'; }
+  if (/\.(xlsx|csv|tsv)$/.test(lower)) { return 'sheet'; }
   if (lower.endsWith('.pdf')) { return 'pdf'; }
   if (/\.(?:txt|text|md|markdown|rst|log|tex|srt|vtt|adoc)$/.test(lower)) { return 'text'; }
   if (/^(?:dockerfile|makefile|cmakelists\.txt)$/.test(lower) ||
@@ -111,16 +147,17 @@ export function fileKind(name: string): string {
 }
 
 export function fileLimit(kind: string): number {
-  return (kind === 'pdf' ? 50 : (kind === 'image' ? 20 : 5)) * 1048576;
+  return (kind === 'pdf' ? 50 : (kind === 'text' || kind === 'code' ? 5 : 20)) * 1048576;
 }
 
 export function validateFile(meta: FileMeta): void {
-  if (!meta.name || !['pdf', 'image', 'text', 'code'].includes(meta.kind)) {
-    throw new Error('支持图片、PDF、纯文本和源代码文件。');
+  if (!meta.name || !['pdf', 'image', 'text', 'code', 'word', 'sheet', 'slides'].includes(meta.kind)) {
+    throw new Error('支持图片、PDF、Office 新版、表格、文本和代码。');
   }
   if (!Number.isSafeInteger(meta.size) || meta.size <= 0) { throw new Error('文件为空或无法读取。'); }
-  if (meta.size > fileLimit(meta.kind)) {
-    throw new Error('单个' + fileTitle(meta.kind) + '文件最多 ' + fileSize(fileLimit(meta.kind)) + '。');
+  const cap = /\.(csv|tsv)$/i.test(meta.name) ? 5 * 1048576 : fileLimit(meta.kind);
+  if (meta.size > cap) {
+    throw new Error('单个' + fileTitle(meta.kind) + '文件最多 ' + fileSize(cap) + '。');
   }
 }
 
@@ -141,7 +178,12 @@ export function checkFiles(files: FileMeta[]): void {
 }
 
 export function cloneRefs(files: FileRef[]): FileRef[] {
-  return files.map((r: FileRef): FileRef => new FileRef(r.id, r.detail === true, r.ocr === true));
+  return files.map((r: FileRef): FileRef => {
+    const copy = new FileRef(r.id, r.detail === true, r.ocr === true);
+    copy.focus = Number.isSafeInteger(r.focus) && r.focus > 0 ? r.focus : 0;
+    copy.pagesOnly = r.pagesOnly === true;
+    return copy;
+  });
 }
 
 export function messageTitle(text: string, files?: FileRef[]): string {
@@ -149,13 +191,13 @@ export function messageTitle(text: string, files?: FileRef[]): string {
 }
 
 export function isDocument(kind: string): boolean {
-  return kind === 'pdf' || kind === 'text' || kind === 'code';
+  return ['pdf', 'text', 'code', 'word', 'slides', 'sheet'].includes(kind);
 }
 
 export function fileStage(files: FileCard[]): string {
   if (files.length > 1) { return 'files'; }
   const kind = files[0]?.meta.kind;
-  return kind === 'image' ? 'photo' : (kind === 'code' ? 'code' : 'document');
+  return kind === 'image' ? 'photo' : (kind === 'code' ? 'code' : (kind === 'sheet' ? 'table' : 'document'));
 }
 
 // Return bounded, user-facing errors only. Never surface native errors containing file paths.
