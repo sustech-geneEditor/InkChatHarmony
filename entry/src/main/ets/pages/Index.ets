@@ -1,8 +1,15 @@
+import { PetLayer, PetLayout } from './PetLayer';
+import { PetSettings } from './PetSettings';
+import { PetRect } from '../core/pet/PetPhysics';
+import { PetPreferences, cleanPreferences, savePet } from '../core/pet/PetPreferences';
+import { NotificationOptions } from '../core/tasks/NotificationManager';
+import { Composer } from './Composer';
+import { LengthMetrics } from '@kit.ArkUI';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { common } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { CredentialStore, validSecret, connectionError } from '../core/CredentialStore';
-import { SearchInfo, SourceLink, publicHost, sensitiveSearch } from '../core/WebSearch';
+import { SearchInfo, SourceLink, publicHost } from '../core/WebSearch';
 import { FormulaReply } from './FormulaReply';
 import { hasFormula } from '../core/Formula';
 import { SearchReply, SourcePanel } from './SearchReply';
@@ -11,23 +18,22 @@ import { Settings, Thread, Turn, endpoint, normalizeBase, usesHighReasoning } fr
 import { AgentRunner } from '../core/agent/AgentRunner';
 import { webPermission } from '../core/agent/ToolPolicy';
 import { MemoryScope, MemoryRef, Note, normalizedNote, Suggestion, classifyNote, explicitNotes, localAction, noteError } from '../core/MemoryPolicy';
-import { ChangeSet, MemoryStore, MemoryRequest } from '../core/MemoryStore';
+import { ChangeSet, MemoryStore } from '../core/MemoryStore';
 import { MemoryDatabase } from '../core/MemoryDatabase';
 import { Topic } from '../core/MemoryBook';
 import { recallSafe } from '../core/MemoryLearner';
-import { MemorySession, PendingTopic, skipMemory, skipSave } from '../core/tools/MemorySession';
+import { PendingTopic, skipMemory, skipSave } from '../core/tools/MemorySession';
 import { MemoryEngine } from '../core/MemoryEngine';
 import { MemoryUsage } from '../core/MemorySummarizer';
-import { RecallCard, RecallPlan } from '../core/MemoryRetriever';
+import { RecallCard } from '../core/MemoryRetriever';
 import { RecallPanel } from './RecallPanel';
 import { util } from '@kit.ArkTS';
 import { MemoryPanel } from './MemoryPanel';
 
-class ReplyMemory {
-  index: number = -1;
-  refs: MemoryRef[] = [];
-  change: ChangeSet = new ChangeSet();
-}
+import { TaskManager, currentTasks, ownedByAbility } from '../core/tasks/TaskManager';
+import { ConversationState, QueueMessage, ReplyLink, ReplyMemory, TaskEvent, TEMPORARY_ID, canStoreText } from '../core/tasks/TaskTypes';
+import { TaskRow } from '../core/tasks/TaskRow';
+
 
 @Entry
 @Component
@@ -66,7 +72,38 @@ struct Index {
   @State private sourceList: SearchInfo = new SearchInfo();
   @State private searchFailure: string = '';
   private searchedQuestion: string = '';
-  private vault: CredentialStore = new CredentialStore();
+  private tasks: TaskManager = currentTasks();
+  private vault: CredentialStore = this.tasks.vault;
+  private unsubscribe?: () => void;
+  private ready: boolean = false;
+  private draftTimer: number = -1;
+  private anchor: number = 0;
+  private gestureScroll: boolean = false;
+  private listHeight: number = 0;
+  private extraHeight: number = 0;
+  @State private petPrefs: PetPreferences = new PetPreferences();
+  @State private alertPrefs: NotificationOptions = new NotificationOptions();
+  @State private petField: PetLayout = new PetLayout();
+  @State private allowedNotifications: boolean = false;
+  @State private petWarning: string = '';
+  @State private petReady: boolean = false;
+  @State private petVisible: boolean = true;
+  private widths: Map<string, number> = new Map<string, number>();
+  private screenWidth: number = 0;
+  private composerY: number = 0;
+  private fieldTimer: number = -1;
+  @State private haptics: boolean = true;
+  @State private follow: boolean = true;
+  @State private taskRows: TaskRow[] = [];
+  @State private unreadCount: number = 0;
+  @State private queue: QueueMessage[] = [];
+  @State private pausedQueue: string = '';
+  @State private unknown: number = -1;
+  @State private queueError: string = '';
+  @State private editingId: string = '';
+  @State private editingText: string = '';
+  @State private canInterrupt: boolean = false;
+  private confirmedStop: boolean = false;
   private lifecycle: number = 0;
   private hidden: boolean = false;
   private restoredConsent: boolean = false;
@@ -81,8 +118,7 @@ struct Index {
   @State private memoryReady: boolean = false;
   @State private localChange: ChangeSet = new ChangeSet();
   @State private badges: ReplyMemory[] = [];
-  private memory: MemoryStore = new MemoryStore();
-  private sequence: number = 0;
+  private memory: MemoryStore = this.tasks.memory;
   private apiKey: string = '';
   private directory: string = '';
   private scroller: Scroller = new Scroller();
@@ -102,12 +138,12 @@ struct Index {
   private disposed: boolean = false;
 
   async aboutToAppear(): Promise<void> {
+    this.disposed = false;
     this.vaultBusy = true;
     try {
       const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
-      const db = await MemoryDatabase.open(context);
+      const db = await this.tasks.open(context);
       if (this.disposed) {
-        db.close();
         return;
       }
       this.database = db;
@@ -119,7 +155,6 @@ struct Index {
       const code = (error as BusinessError).code;
       hilog.error(0x0001, 'InkStore', 'page-error=%{public}d', Number.isInteger(code) ? code : 0);
       this.directory = '';
-      this.database?.close();
       this.database = undefined;
       this.engine = undefined;
       this.memory = new MemoryStore();
@@ -143,8 +178,11 @@ struct Index {
       this.configured = !!this.connectionId;
       if (this.database) {
         this.spaces = this.database.spacesFor(this.config.base);
-        this.memory.attach(this.database, this.config.base, !this.connectionId);
-        this.engine = new MemoryEngine(this.database, this.memory);
+        if (!this.tasks.engine) {
+          this.memory.attach(this.database, this.config.base, !this.connectionId);
+          this.tasks.engine = new MemoryEngine(this.database, this.memory);
+        }
+        this.engine = this.tasks.engine;
         this.engine.changed = () => this.refreshMemory();
         if (!this.hidden && !this.connectionId) {
           this.engine.schedule();
@@ -152,13 +190,30 @@ struct Index {
       } else {
         this.memory.open(this.directory, this.config.base);
       }
+      this.tasks.connect(this.config, this.connectionId, this.apiKey);
+      this.petPrefs = cleanPreferences(this.tasks.pet.settings);
+      this.alertPrefs = this.tasks.notifications.options;
+      this.haptics = this.petPrefs.haptics;
+      this.petReady = true;
+      this.observeTasks();
       this.refreshMemory();
-      // An explicit blank resume ID prevents old threads reopening after an account change.
-      const resume = archive.resumeId === undefined ? this.history[0] :
-        this.history.find((thread: Thread): boolean => thread.id === archive.resumeId);
+      // Resolve an incoming reply before visiting the resume thread. Visiting it first
+      // would acknowledge every later answer even when opening an earlier notification.
+      const link = this.tasks.takeRoute();
+      const target = link ? this.history.find((t: Thread): boolean =>
+        t.id === link.thread && (t.count ?? 0) > link.pos) : undefined;
+      const resume = target ?? (archive.resumeId === undefined ? this.history[0] :
+        this.history.find((thread: Thread): boolean => thread.id === archive.resumeId));
       if (resume) {
-        this.selectThread(resume);
+        this.selectThread(resume, target && link ? link.pos : -1);
       }
+      this.ready = true;
+      if (!resume) {
+        this.draft = this.tasks.state('').draft;
+        this.tasks.view('', true);
+      }
+      this.refreshTasks();
+      this.openNotification();
       this.checkVault();
     } catch {
       if (this.database) {
@@ -170,21 +225,30 @@ struct Index {
   }
 
   aboutToDisappear(): void {
+    this.savePosition();
     this.disposed = true;
-    this.onPageHide();
-    this.database?.close();
-    this.sequence++;
-    this.memory.invalidate();
-    this.active?.stop();
+    this.unsubscribe?.();
+    this.unsubscribe = undefined;
+    this.tasks.view('', false);
+    if (this.engine) {
+      this.engine.changed = () => {};
+    }
+    if (!ownedByAbility(this.tasks)) {
+      this.tasks.destroy();
+    }
+    this.lifecycle++;
     this.writing = false;
     this.active = undefined;
     this.resetBadges();
     if (this.temporary) {
+      this.tasks.forget(TEMPORARY_ID);
       this.draft = '';
       this.partial = '';
       this.turns = [];
     }
     clearTimeout(this.scrollTimer);
+    clearTimeout(this.draftTimer);
+    clearTimeout(this.fieldTimer);
     this.apiKey = '';
     this.inputKey = '';
     this.configured = false;
@@ -199,9 +263,7 @@ struct Index {
       return true;
     }
     if (this.temporary) {
-      if (!this.writing) {
-        this.leaveTemporary();
-      }
+      this.leaveTemporary();
       return true;
     }
     return false;
@@ -223,11 +285,428 @@ struct Index {
     }
   }
 
-  private bottom(): void {
+  private async notificationAccess(open: boolean = false, ask: boolean = false): Promise<void> {
+    const service = this.tasks.notifications;
+    this.allowedNotifications = open ? await service.settings() : await service.permission(ask);
+    if (!this.allowedNotifications && ask) {
+      this.petWarning = '系统通知尚未启用。你可以从系统设置打开，应用内未读提醒仍会保留。';
+    } else {
+      this.petWarning = '';
+    }
+  }
+
+  private async savePreferences(prefs: PetPreferences, alerts: NotificationOptions, reset: boolean): Promise<void> {
+    const db = this.database;
+    const clean = cleanPreferences(prefs);
+    const epoch = this.lifecycle;
+    if (!db) {
+      this.petWarning = '加密存档不可用。';
+      return;
+    }
+    try {
+      let valid = canStoreText(clean.name, this.apiKey);
+      if (this.connectionId && clean.name !== this.petPrefs.name) {
+        const record = await this.vault.load(this.connectionId, this.config);
+        valid = canStoreText(clean.name, record.value);
+        record.value = '';
+      }
+      if (!valid || epoch !== this.lifecycle || this.hidden) {
+        this.petWarning = '请检查名称或重新解锁。';
+        return;
+      }
+      db.write(() => {
+        savePet(db, clean);
+        this.tasks.notifications.save(alerts);
+      });
+      this.tasks.pet.configure(clean, Date.now(), reset);
+      this.petPrefs = clean;
+      this.alertPrefs = alerts;
+      this.haptics = clean.haptics;
+      this.closePanel();
+      this.updateField();
+    } catch {
+      this.petWarning = '未能保存桌宠设置，请解锁并检查空间。';
+    }
+  }
+
+  private updateField(scrolling: boolean = false): void {
+    if (!this.petPrefs.enabled || this.screenWidth < 1 || this.composerY < 1 || this.disposed) {
+      return;
+    }
+    const field = new PetLayout();
+    field.width = this.screenWidth;
+    field.floor = this.composerY + 4;
+    field.scrolling = scrolling || this.gestureScroll;
+    field.reading = !this.follow;
+    if (this.turns.length) {
+      const bottom = this.listHeight + 60;
+      if (field.scrolling || !this.listHeight) {
+        field.blocked.push(new PetRect(0, 60, field.width, Math.max(0, bottom - 60)));
+      } else {
+        const end = Math.min(this.turns.length + (this.writing ? 1 : 0), this.anchor + 24);
+        for (let i = this.anchor; i < end; i++) {
+          try {
+            const rect = this.scroller.getItemRect(i);
+            if (rect.height > 0) {
+              const y = Math.max(60, 60 + rect.y - 4);
+              const height = Math.min(60 + rect.y + rect.height + 4, bottom) - y;
+              if (height <= 0) {
+                continue;
+              }
+              const bubble = this.turns[i]?.role === 'user' ? this.widths.get(this.current + '/' + i) : undefined;
+              const x = bubble ? Math.max(0, field.width - bubble - 28) : 0;
+              const answer = this.turns[i];
+              const detail = this.badges.find((entry: ReplyMemory): boolean => entry.index === i);
+              const count = Number(!!answer?.cost) + Number(!!answer?.written?.length) +
+                Number(!!detail?.change.saved) + Number(!!detail?.refs.length && !this.engine);
+              const badge = (answer?.role === 'assistant' && count > 0) || (!answer && !!this.memoryProgress);
+              if (badge) {
+                const left = this.sideInset('left');
+                const right = this.sideInset('right');
+                const top = 60 + rect.y - this.petPrefs.size - 12;
+                const extent = this.petPrefs.size + 20 + Math.max(1, count) * 40;
+                if (top + extent > 60 && top < bottom) {
+                  field.badges.push(new PetRect(left, top, Math.max(0, field.width - left - right),
+                    Math.min(bottom - top, extent)));
+                }
+              }
+              field.blocked.push(new PetRect(x, y, field.width - x, height));
+              if (!badge && x >= this.petPrefs.size + 10) {
+                field.platforms.push(new PetRect(0, y + height, x - 5, 1));
+              }
+              if (!badge && y - 60 >= this.petPrefs.size) {
+                field.platforms.push(new PetRect(x, y, field.width - x, 1));
+              }
+            }
+          } catch {
+            field.blocked = [new PetRect(0, 60, field.width, Math.max(0, bottom - 60))];
+            break;
+          }
+        }
+      }
+    } else {
+      field.blocked.push(new PetRect(24, (field.floor + 60) / 2 - 48, field.width - 48, 96));
+    }
+    const baseY = this.composerY - (this.tasks.pet.docked() || (!this.turns.length && !this.localChange.saved) ?
+      0 : this.petPrefs.size);
+    const extraTop = baseY - this.extraHeight;
+    if (this.extraHeight > 0) {
+      field.badges.push(new PetRect(this.sideInset('left'), extraTop - 2,
+        field.width - this.sideInset('left') - this.sideInset('right'), baseY - extraTop + 2));
+    }
+    if (this.localChange.saved) {
+      const left = this.sideInset('left');
+      const top = Math.max(60, extraTop - this.petPrefs.size - 12);
+      field.badges.push(new PetRect(left, top, field.width - left - this.sideInset('right'), Math.max(0, baseY - top)));
+    }
+    this.petField = field;
+  }
+
+  private sideInset(side: string): number {
+    return this.petPrefs.enabled && this.petPrefs.dock === side ? this.petPrefs.size + 4 : 20;
+  }
+
+  private scheduleField(): void {
+    clearTimeout(this.fieldTimer);
+    this.fieldTimer = setTimeout(() => this.updateField(), 90);
+  }
+
+  private observeTasks(): void {
+    this.unsubscribe?.();
+    this.unsubscribe = this.tasks.events.listen((event: TaskEvent) => this.onTask(event));
+  }
+
+  private onTask(event: TaskEvent): void {
+    if (this.disposed) {
+      return;
+    }
+    const kind = event.kind;
+    if (kind === 'position') {
+      const previous = this.petPrefs.dock;
+      this.petPrefs = cleanPreferences(this.tasks.pet.settings);
+      if (this.petPrefs.dock !== previous) {
+        this.bottom();
+      }
+      this.scheduleField();
+      return;
+    }
+    if (kind === 'typing') {
+      return;
+    }
+    if (kind === 'lock' || kind === 'background') {
+      this.apiKey = '';
+      this.inputKey = '';
+      this.configured = !!this.connectionId;
+      return;
+    }
+    if (kind === 'route' || kind === 'foreground') {
+      this.openNotification();
+      this.askPending();
+      return;
+    }
+    if (kind === 'text') {
+      if (event.thread === this.current && !this.hidden) {
+        this.partial = this.tasks.state(this.current).active?.partial ?? '';
+        this.bottom();
+      }
+      return;
+    }
+    if (kind === 'incompatible') {
+      this.assist = false;
+    }
+    const updateHistory = ['begin', 'done', 'cut', 'failed', 'stop', 'connection', 'timeout', 'revoked', 'expired', 'queued'].includes(kind);
+    if (updateHistory && event.thread && event.thread !== TEMPORARY_ID) {
+      if (this.database) {
+        this.history = this.database.history();
+      } else if (kind !== 'queued') {
+        this.commitLegacy(event.thread);
+      }
+    }
+    this.webPaused = this.tasks.webPaused;
+    this.memoryPaused = this.tasks.memoryPaused;
+    if (this.tasks.warning) {
+      this.diskWarning = this.tasks.warning;
+    }
+    if (event.thread === this.current) {
+      this.syncTask(updateHistory);
+      if (kind === 'begin' || kind === 'done' || kind === 'cut' || kind === 'progress') {
+        this.bottom();
+      }
+    }
+    if (kind === 'done' || kind === 'learned' || kind === 'failed' || kind === 'stop') {
+      this.refreshMemory();
+      this.askPending();
+    }
+    this.refreshTasks();
+  }
+
+  private commitLegacy(id: string): void {
+    const item = new Thread();
+    item.id = id;
+    item.base = this.config.base;
+    item.turns = this.tasks.turns(id);
+    if (item.turns.length) {
+      item.title = item.turns[0].content.replace(/\s+/g, ' ').slice(0, 32);
+      this.history = [item].concat(this.history.filter((t: Thread): boolean => t.id !== id));
+      this.persist();
+    }
+  }
+
+  private syncTask(reload: boolean): void {
+    const state = this.tasks.state(this.current);
+    const task = state.active;
+    this.writing = !!task;
+    this.canInterrupt = task?.began === true && !task.stopping;
+    this.active = task?.runner;
+    this.partial = task?.partial ?? '';
+    this.searchProgress = task?.webStatus ?? '';
+    this.searches = task?.searches.slice() ?? [];
+    this.memoryProgress = task?.stage === 'suspended' ? '已暂停，等待回到前台' : (task?.memoryStatus ?? '');
+    if (!task) {
+      this.showQueries = false;
+    }
+    this.notice = state.issue;
+    this.searchedQuestion = state.failedQuestion;
+    this.searchFailure = state.failure === 'failed' && !!state.failedQuestion &&
+      (this.webPaused || webPermission(state.failedQuestion) === 'explicit') ? 'failed' : '';
+    this.queue = state.queue.items.slice();
+    this.pausedQueue = state.queue.paused;
+    this.unknown = state.unknown;
+    if (reload) {
+      this.turns = this.tasks.turns(this.current);
+      this.scheduleField();
+      this.badges = state.badges.slice();
+    }
+  }
+
+  private refreshTasks(): void {
+    const rows: TaskRow[] = [];
+    this.tasks.all().forEach((state: ConversationState) => {
+      if (state.id === TEMPORARY_ID && !this.temporary) {
+        return;
+      }
+      const row = new TaskRow();
+      row.id = state.id;
+      row.title = state.id === TEMPORARY_ID ? '临时聊天' :
+        (this.history.find((t: Thread): boolean => t.id === state.id)?.title ?? '新对话');
+      row.status = state.label();
+      row.unread = state.unread.length;
+      row.active = !!state.active;
+      row.waiting = state.queue.items.length;
+      row.paused = !!state.queue.paused;
+      rows.push(row);
+    });
+    this.taskRows = rows.sort((a: TaskRow, b: TaskRow): number => Number(b.active) - Number(a.active) || b.unread - a.unread);
+    this.unreadCount = this.tasks.unread().length;
+  }
+
+  private statusOf(id: string, rows: TaskRow[]): string {
+    const row = rows.find((r: TaskRow): boolean => r.id === id);
+    if (!row) {
+      return '';
+    }
+    return row.status + (row.active && row.unread ? ' · ' + row.unread + ' 新' : '') +
+      (row.waiting && row.active ? ' · 等 ' + row.waiting : '');
+  }
+
+  private askPending(): void {
+    if (this.hidden || this.panel || this.temporary || this.writing || !this.tasks.background.foreground) {
+      return;
+    }
+    const c = this.tasks.state(this.current);
+    const prompt = c.confirmations.shift();
+    if (prompt) {
+      if (prompt.proposals.length) {
+        this.confirmTopics(prompt.proposals, this.current, prompt.pos);
+      } else if (prompt.plan) {
+        const badge = new ReplyMemory();
+        badge.index = prompt.pos;
+        this.recordChange(prompt.plan, badge);
+      }
+    }
+  }
+
+  private openNotification(): void {
+    if (this.hidden || this.disposed || !this.database || this.temporary) {
+      return;
+    }
+    const link = this.tasks.takeRoute();
+    if (link) {
+      this.openReply(link);
+    }
+  }
+
+  private openReply(link: ReplyLink): void {
+    const item = this.history.find((thread: Thread): boolean => thread.id === link.thread);
+    if (!item || this.temporary || (item.count ?? 0) <= link.pos) {
+      return;
+    }
+    this.selectThread(item, link.pos);
+  }
+
+  private envelope(): void {
+    const links = this.tasks.unread();
+    if (links.length === 1 && !this.temporary) {
+      this.openReply(links[0]);
+    } else {
+      this.openPanel('tasks');
+    }
+  }
+
+  private openPanel(name: string): void {
+    if (name === 'pet') {
+      this.petPrefs = cleanPreferences(this.tasks.pet.settings);
+      this.alertPrefs = JSON.parse(JSON.stringify(this.tasks.notifications.options)) as NotificationOptions;
+      this.notificationAccess();
+    }
+    this.tasks.view(this.current, false);
+    this.panel = name;
+    this.refreshTasks();
+  }
+
+  private showTask(id: string): void {
+    const state = this.tasks.state(id);
+    if (state.unread.length) {
+      this.openReply(state.unread[0]);
+      return;
+    }
+    if (id === TEMPORARY_ID) {
+      this.closePanel();
+      return;
+    }
+    const item = this.history.find((t: Thread): boolean => t.id === id);
+    if (item) {
+      this.selectThread(item);
+    }
+  }
+
+  private savePosition(): void {
+    clearTimeout(this.draftTimer);
+    if (!this.ready) {
+      return;
+    }
+    const c = this.tasks.state(this.current);
+    c.follow = this.follow;
+    c.anchor = this.anchor;
+    if (this.turns.length > 0 && !this.follow) {
+      try {
+        c.offset = this.scroller.getItemRect(c.anchor).y;
+      } catch {
+        c.offset = 0;
+      }
+    }
+    this.tasks.draft(this.current, this.draft);
+  }
+
+  private onDraft(value: string): void {
+    this.draft = value;
+    clearTimeout(this.draftTimer);
+    this.draftTimer = setTimeout(() => { this.tasks.draft(this.current, this.draft); }, 450);
+    if (value) {
+      this.tasks.events.emit('typing', this.current);
+    }
+  }
+
+  private restorePosition(pos: number = -1): void {
+    const c = this.tasks.state(this.current);
+    this.anchor = pos >= 0 ? pos : c.anchor;
+    this.follow = pos < 0 && c.follow;
+    c.follow = this.follow;
     clearTimeout(this.scrollTimer);
+    if (pos < 0 && this.follow) {
+      this.bottom();
+    } else if (this.turns.length) {
+      this.scrollTimer = setTimeout(() => {
+        if (c.id === this.current && !this.disposed) {
+          this.scroller.scrollToIndex(Math.min(this.anchor, this.turns.length - 1), false, ScrollAlign.START,
+            { extraOffset: LengthMetrics.vp(pos >= 0 ? 0 : -c.offset) });
+        }
+      }, 60);
+    }
+    if (pos >= 0 || this.follow) {
+      this.tasks.markRead(c.id, pos >= 0 ? pos : 2147483647);
+    }
+  }
+
+  private trackScroll(delta: number): void {
+    if (!this.gestureScroll || !this.turns.length) {
+      return;
+    }
+    const last = this.turns.length - 1 + (this.writing ? 1 : 0);
+    let near = false;
+    try {
+      const rect = this.scroller.getItemRect(last);
+      near = this.scroller.isAtEnd() || (rect.height > 0 && rect.y + rect.height <= this.listHeight + 48);
+    } catch {
+      // An older scroll event can outlive its List when the conversation changes.
+      return;
+    }
+    if (delta < 0 || near) {
+      this.follow = near;
+      this.tasks.state(this.current).follow = near;
+      if (!near) {
+        clearTimeout(this.scrollTimer);
+      } else {
+        this.tasks.markRead(this.current);
+      }
+    }
+  }
+
+  private bottom(force: boolean = false): void {
+    if (force) {
+      this.follow = true;
+      this.tasks.state(this.current).follow = true;
+      this.tasks.markRead(this.current);
+    }
+    if (this.hidden || !this.follow || !this.turns.length || this.panel) {
+      return;
+    }
+    clearTimeout(this.scrollTimer);
+    const id = this.current;
     this.scrollTimer = setTimeout(() => {
-      if (this.turns.length > 0) {
+      if (this.turns.length && this.current === id && !this.disposed && this.follow && !this.gestureScroll) {
         this.scroller.scrollEdge(Edge.Bottom);
+        this.scheduleField();
       }
     }, 30);
   }
@@ -240,46 +719,61 @@ struct Index {
     this.topics = [];
     this.formError = '';
     this.panel = '';
+    this.editingId = '';
+    this.editingText = '';
     this.cards = [];
+    this.tasks.view(this.current, !this.hidden);
+    this.scheduleField();
+    this.askPending();
   }
 
-  private selectThread(item: Thread): void {
-    if (this.temporary || this.writing) {
+  private selectThread(item: Thread, pos: number = -1): void {
+    if (this.temporary || (this.database && item.space !== this.database.space)) {
       return;
     }
-    this.memory.invalidate();
+    if (this.ready) {
+      this.savePosition();
+    }
     this.resetSearch();
     this.resetBadges();
     try {
-      if (this.database && item.space !== this.database.space) {
-        return;
+      if (!this.database) {
+        this.tasks.state(item.id).volatileTurns = item.turns.slice();
       }
-      this.turns = this.database ? this.database.readTurns(item.id) : item.turns.slice();
       this.current = item.id;
+      this.syncTask(true);
+      this.database?.resume(item.id);
     } catch {
       this.diskWarning = '这段对话暂时无法读取。';
       return;
     }
-    this.draft = '';
-    this.notice = item.base !== this.config.base ? '此对话属于另一个接口。请切回原地址，或新建对话。' : '';
+    const selected = this.tasks.state(this.current);
+    this.draft = selected.editing ?? selected.draft;
+    if (item.base !== this.config.base) {
+      this.notice = '此对话属于另一个接口。请切回原地址，或新建对话。';
+    }
     this.closePanel();
-    this.bottom();
+    this.restorePosition(pos);
+    this.refreshTasks();
   }
 
-  private newChat(): void {
-    if (this.writing) {
-      return;
+  private newChat(save: boolean = true): void {
+    if (save && !this.temporary) {
+      this.savePosition();
     }
-    this.sequence++;
+    clearTimeout(this.scrollTimer);
     this.resetSearch();
-    this.memory.invalidate();
     this.resetBadges();
     this.current = '';
-    this.turns = [];
-    this.draft = '';
+    this.syncTask(true);
+    this.draft = this.tasks.state('').editing ?? this.tasks.state('').draft;
+    this.follow = true;
+    this.anchor = 0;
     this.notice = '';
-    this.partial = '';
     this.closePanel();
+    this.database?.resume('');
+    this.tasks.pet.welcome(Date.now());
+    this.refreshTasks();
   }
 
   private deleteThread(id: string): void {
@@ -287,6 +781,7 @@ struct Index {
       title: '删除这段对话？', message: '删除后无法恢复。',
       primaryButton: { value: '取消', action: () => {} },
       secondaryButton: { value: '删除', fontColor: '#BB3024', action: () => {
+        this.tasks.forget(id);
         if (this.database) {
           try {
             this.engine?.cancel();
@@ -302,15 +797,16 @@ struct Index {
         }
         this.history = this.history.filter((item: Thread): boolean => item.id !== id);
         if (this.current === id) {
-          this.newChat();
+          this.newChat(false);
         }
+        this.refreshTasks();
         this.persist();
       } }
     });
   }
 
   private settings(): void {
-    if (this.writing || this.vaultBusy) {
+    if (this.vaultBusy) {
       return;
     }
     this.chosen = '';
@@ -327,34 +823,48 @@ struct Index {
     this.allowSaved = false;
     this.existingNotes = !this.temporary && this.memory.hasNotes(this.config.base);
     this.formError = '';
-    this.panel = 'settings';
+    this.openPanel('settings');
   }
 
   onPageHide(): void {
-    this.engine?.cancel();
+    this.savePosition();
     this.hidden = true;
+    this.petVisible = false;
+    this.tasks.view(this.current, false);
     this.lifecycle++;
     this.inputKey = '';
     this.allowSaved = false;
-    this.active?.stop();
     this.apiKey = '';
     this.configured = !!this.connectionId;
     this.assist = false;
-    this.memory.invalidate();
-    if (!this.connectionId) {
-      this.memory.bind(this.config.base, false);
-      this.refreshMemory();
+    if (!ownedByAbility(this.tasks)) {
+      this.tasks.backgrounded();
     }
   }
 
   onPageShow(): void {
     if (this.hidden) {
       this.hidden = false;
+      this.petVisible = true;
+      this.scheduleField();
+      if (!ownedByAbility(this.tasks)) {
+        this.tasks.foregrounded();
+      }
+      this.tasks.view(this.current, !this.panel);
+      this.syncTask(true);
+      this.refreshTasks();
       if (this.restoredConsent) {
         this.engine?.schedule();
       }
       if (!this.vaultBusy && this.directory) {
         this.checkVault();
+        this.tasks.notifications.permission();
+      }
+      this.bottom();
+      this.openNotification();
+      this.askPending();
+      if (!this.panel && this.follow) {
+        this.tasks.markRead(this.current);
       }
     }
   }
@@ -416,25 +926,27 @@ struct Index {
   }
 
   private confirmClear(): void {
-    if (this.writing || this.vaultBusy) {
+    if (this.vaultBusy) {
       return;
     }
     this.getUIContext().showAlertDialog({
       title: '清除连接密钥？',
-      message: '删除本应用在系统中保存的密钥并断开连接。聊天记录和记忆保留在本机。',
+      message: '停止当前任务并删除系统中保存的密钥。聊天记录、队列和记忆保留在本机。',
       primaryButton: { value: '取消', action: () => {} },
       secondaryButton: { value: '确认清除', fontColor: '#BB3024', action: () => { this.clearCredential(); } }
     });
   }
 
   private async clearCredential(): Promise<void> {
-    if (this.vaultBusy || this.writing || this.hidden) {
+    if (this.vaultBusy || this.hidden) {
       return;
     }
     const previous = this.connectionId;
+    this.tasks.pauseForConnection();
     this.lifecycle++;
     this.engine?.cancel();
     this.connectionId = '';
+    this.tasks.connect(this.config, '', '', true);
     this.restoredConsent = false;
     this.vaultBusy = true;
     this.configured = false;
@@ -494,7 +1006,7 @@ struct Index {
   }
 
   private async saveSettings(): Promise<void> {
-    if (this.writing || this.vaultBusy || this.hidden) {
+    if (this.vaultBusy || this.hidden) {
       return;
     }
     const base = normalizeBase(this.inputBase);
@@ -504,6 +1016,19 @@ struct Index {
     const previous = this.connectionId;
     const remember = this.remember;
     const freshIdentity = replacing || changed;
+    const disruptive = freshIdentity || remember !== !!previous || (!this.allowWeb && this.config.autoWeb !== false);
+    if (disruptive && this.tasks.hasWork() && !this.confirmedStop) {
+      this.getUIContext().showAlertDialog({
+        title: '停止原连接的任务？', message: '在途请求会停止，剩余队列保留在原账号，需手动继续。',
+        primaryButton: { value: '取消', action: () => {} },
+        secondaryButton: { value: '停止并保存', action: () => {
+          this.confirmedStop = true;
+          this.saveSettings();
+          this.confirmedStop = false;
+        } }
+      });
+      return;
+    }
     if ((this.separate || this.returnDefault || this.chosen) && !replacing) {
       this.formError = '切换账号请填写对应的密钥。';
       return;
@@ -586,6 +1111,10 @@ struct Index {
         return;
       }
       const nextId = reuse ? previous : staged;
+      if (disruptive) {
+        this.savePosition();
+        this.tasks.pauseForConnection();
+      }
       if (this.directory) {
         try {
           if (this.database) {
@@ -622,6 +1151,14 @@ struct Index {
       }
       this.configured = true;
       this.apiKey = remember ? '' : nextKey;
+      this.tasks.connect(config, nextId, this.apiKey, disruptive);
+      this.tasks.webPaused = false;
+      this.tasks.memoryPaused = false;
+      if (freshIdentity && this.database) {
+        this.draft = this.tasks.state('').draft;
+        this.syncTask(true);
+        this.refreshTasks();
+      }
       this.vaultNotice = '';
       this.inputKey = '';
       this.webPaused = false;
@@ -683,10 +1220,8 @@ struct Index {
   }
 
   private showSources(info: SearchInfo): void {
-    if (!this.writing) {
-      this.sourceList = info;
-      this.panel = 'sources';
-    }
+    this.sourceList = info;
+    this.openPanel('sources');
   }
 
   private openSource(source: SourceLink): void {
@@ -800,11 +1335,11 @@ struct Index {
   }
 
   private openMemory(query: string = ''): void {
-    if (this.temporary || this.writing) {
+    if (this.temporary) {
       return;
     }
     this.memoryQuery = query;
-    this.panel = 'memory';
+    this.openPanel('memory');
     this.refreshMemory();
     if (this.connectionId && !this.restoredConsent && this.paused && !this.vaultBusy) {
       this.restoreMemoryAccess();
@@ -831,13 +1366,14 @@ struct Index {
 
   private leaveTemporary(): void {
     const leave = (): void => {
-      this.memory.setTemporary(false);
+      this.tasks.forget(TEMPORARY_ID);
       this.engine?.schedule();
       this.temporary = false;
-      this.newChat();
+      this.newChat(false);
+      this.openNotification();
       this.refreshMemory();
     };
-    if (!this.turns.length && !this.draft.trim()) {
+    if (!this.turns.length && !this.draft.trim() && !this.queue.length && !this.writing) {
       leave();
       return;
     }
@@ -849,9 +1385,6 @@ struct Index {
   }
 
   private startTemporary(): void {
-    if (this.writing) {
-      return;
-    }
     if (this.draft.trim()) {
       this.getUIContext().showAlertDialog({
         title: '打开临时聊天？', message: '当前输入框还有未发送的草稿。进入后会清空草稿。',
@@ -864,15 +1397,21 @@ struct Index {
   }
 
   private enterTemporary(): void {
-    this.newChat();
-    this.engine?.cancel();
+    clearTimeout(this.draftTimer);
+    this.tasks.draft(this.current, '');
     this.temporary = true;
-    this.memory.setTemporary(true);
+    this.current = TEMPORARY_ID;
+    this.resetSearch();
+    this.resetBadges();
+    this.draft = '';
+    this.follow = true;
+    this.syncTask(true);
+    this.closePanel();
     this.refreshMemory();
   }
 
   private async toggleMemory(enabled: boolean, automatic: boolean, history?: boolean): Promise<void> {
-    if (this.hidden || this.vaultBusy || this.writing || this.temporary) {
+    if (this.hidden || this.vaultBusy || this.temporary) {
       return;
     }
     if (enabled && this.connectionId && this.memory.paused()) {
@@ -895,6 +1434,9 @@ struct Index {
     if (!this.memory.configure(enabled, automatic, history)) {
       this.refreshMemory();
       return;
+    }
+    if (!enabled || !automatic || history === false) {
+      this.tasks.revokeMemory();
     }
     this.engine?.schedule();
     if (!enabled || !automatic) {
@@ -919,6 +1461,7 @@ struct Index {
       }
       try {
         this.engine?.cancel();
+        this.tasks.revokeMemory();
         this.database.forget(this.config.base, note);
         this.memory.reload();
         this.engine?.schedule();
@@ -958,7 +1501,7 @@ struct Index {
   }
 
   private showChange(plan: ChangeSet): void {
-    if (this.writing || !plan.saved) {
+    if (!plan.saved) {
       return;
     }
     this.getUIContext().showAlertDialog({
@@ -1035,7 +1578,7 @@ struct Index {
       primaryButton: { value: '保持原样', action: () => {} },
       secondaryButton: { value: '确认更新', action: () => {
         if (!db || !engine || space !== db.space || this.current !== thread || epoch !== this.lifecycle ||
-          this.writing || this.hidden || !this.memory.enabled() || !this.memory.snapshot().automatic) {
+          this.hidden || !this.memory.enabled() || !this.memory.snapshot().automatic) {
           return;
         }
         try {
@@ -1082,7 +1625,7 @@ struct Index {
   private async changeTopic(action: string, selected: Topic, text: string): Promise<string> {
     const engine = this.engine;
     const db = this.database;
-    if (!engine || !db || this.temporary || this.writing || this.hidden || this.vaultBusy || this.memory.paused()) {
+    if (!engine || !db || this.temporary || this.hidden || this.vaultBusy || this.memory.paused()) {
       return '请先允许当前连接使用记忆。';
     }
     const epoch = this.lifecycle;
@@ -1095,7 +1638,7 @@ struct Index {
         key = record.value;
         record.value = '';
       }
-      if (epoch !== this.lifecycle || this.hidden || db.space !== space || this.writing) {
+      if (epoch !== this.lifecycle || this.hidden || db.space !== space) {
         return '操作已取消。';
       }
       if (action === 'import') {
@@ -1172,7 +1715,7 @@ struct Index {
   }
 
   private async writeManual(text: string, id: string): Promise<string> {
-    if (this.vaultBusy || this.hidden || this.temporary || this.writing) {
+    if (this.vaultBusy || this.hidden || this.temporary ) {
       return '请返回普通聊天后重试。';
     }
     let key = this.apiKey;
@@ -1254,7 +1797,7 @@ struct Index {
   }
 
   private explore(view: string, query: string = '', source?: Turn): void {
-    if (!this.engine || this.temporary || this.writing || !this.database) {
+    if (!this.engine || this.temporary || !this.database) {
       return;
     }
     try {
@@ -1298,7 +1841,7 @@ struct Index {
         this.cards = retriever.browse(view, query);
       }
       this.view = view;
-      this.panel = 'recall';
+      this.openPanel('recall');
     } catch {
       this.memoryError = '暂时无法读取记忆。';
     }
@@ -1318,15 +1861,14 @@ struct Index {
     }
     const thread = this.history.find((t: Thread): boolean => t.id === card.thread);
     if (thread) {
-      this.selectThread(thread);
-      clearTimeout(this.scrollTimer);
-      this.scrollTimer = setTimeout((): void => { this.scroller.scrollToIndex(card.position); }, 70);
+      this.selectThread(thread, card.position);
     }
   }
 
   private hideMemory(card: RecallCard): void {
     try {
       this.engine?.cancel();
+      this.tasks.revokeMemory();
       this.database?.hide(card.id, this.config.base);
       this.memory.reload();
       this.refreshMemory();
@@ -1339,12 +1881,16 @@ struct Index {
     }
   }
 
-  private async submit(picked: string = ''): Promise<void> {
-    if (this.writing) {
-      this.active?.stop();
+  private async submit(picked: string = '', interrupt: boolean = false): Promise<void> {
+    if (this.writing && !this.draft.trim()) {
+      this.tasks.stop(this.current);
       return;
     }
     if (this.hidden || this.vaultBusy || !this.draft.trim()) {
+      return;
+    }
+    if (this.unknown >= 0) {
+      this.showQueue();
       return;
     }
     const cmd = localAction(this.draft.trim());
@@ -1353,13 +1899,14 @@ struct Index {
       return;
     }
     const epoch = this.lifecycle;
+    const origin = this.current;
     let key = this.apiKey;
     if (this.connectionId) {
       this.vaultBusy = true;
       const original = this.draft;
       try {
         const record = await this.vault.load(this.connectionId, this.config);
-        if (epoch !== this.lifecycle || this.hidden || original !== this.draft ||
+        if (epoch !== this.lifecycle || this.hidden || original !== this.draft || origin !== this.current ||
           record.destination !== endpoint(this.config)) {
           return;
         }
@@ -1389,8 +1936,7 @@ struct Index {
       return;
     }
     const message = this.redact(this.draft.trim(), false, key);
-    if ((this.config.responses && this.config.autoWeb !== false) &&
-      (message !== this.draft.trim() || sensitiveSearch(message))) {
+    if (message !== this.draft.trim() || !canStoreText(message, key)) {
       this.draft = '';
       this.notice = '问题可能含有密钥或其他凭证，已阻止发送。';
       return;
@@ -1414,161 +1960,90 @@ struct Index {
     const memoryAllowed = !this.temporary && this.memory.enabled() && !skipMemory(message);
     const agentMemory = !!this.engine && memoryAllowed && this.config.responses && !this.memoryPaused &&
       this.ordinaryOnce !== message;
-    let recall = new RecallPlan();
-    if (this.engine && memoryAllowed) {
-      const original = this.draft;
-      this.vaultBusy = true;
-      try {
-        recall = await this.engine.prepare(message, this.current, key, picked, agentMemory);
-        if (this.hidden || epoch !== this.lifecycle || original !== this.draft) {
-          return;
-        }
-      } catch {
-        this.diskWarning = '本次未能读取历史记忆，请重试。';
-        return;
-      } finally {
-        this.vaultBusy = false;
-      }
-    }
+    const q = new QueueMessage();
+    q.text = message;
+    q.thread = this.current || new Thread().id;
+    q.space = this.database?.space ?? this.config.base;
+    q.config = new Settings(this.config.base, this.config.model, this.config.responses, this.config.stream);
+    q.config.autoWeb = this.config.autoWeb;
+    q.web = webCapable;
+    q.memory = memoryAllowed;
+    q.history = memoryAllowed && this.scope.history;
+    q.automatic = memoryAllowed && this.scope.automatic && !skipSave(message);
+    q.agent = agentMemory;
+    q.suggest = this.assist;
+    q.picked = picked;
+    q.connection = this.connectionId;
     this.resetSearch();
-    if (webCapable) {
-      this.searchedQuestion = message;
-    }
-    const question = new Turn('user', message);
-    question.at = Date.now();
-    question.mode = memoryAllowed && this.scope.automatic && !skipSave(message) ? 'ordinary' : 'private';
-    this.turns = this.turns.concat([question]);
+    clearTimeout(this.draftTimer);
+    this.current = q.thread;
+    this.tasks.view(this.current, !this.panel);
     this.draft = '';
     this.notice = '';
-    this.partial = '';
-    this.writing = true;
-    this.commit();
-    const request = !memoryAllowed || this.engine ? new MemoryRequest() :
-      this.memory.prepare(this.config.base, message, key, this.assist && !webCapable);
-    if (this.engine) {
-      request.selected = recall.selected;
-    }
-    const serial = ++this.sequence;
+    this.follow = true;
+    this.tasks.state(this.current).follow = true;
     try {
-      const blocks = agentMemory ? (this.database?.exclusions() ?? []) : [];
-      const tools = agentMemory && this.database ? new MemorySession(this.database, this.memory.snapshot(),
-        this.current, message, recall, (value: string): boolean => recallSafe(value, key, blocks)) : undefined;
-      const task: AgentRunner = new AgentRunner((fragment: string) => {
-        if (serial !== this.sequence) {
-          return;
-        }
-        this.partial = this.redact(fragment, true, key);
-        this.bottom();
-      }, (result: string, issue: string, refused: boolean) => {
-        if (serial !== this.sequence) {
-          return;
-        }
-        this.active = undefined;
-        this.partial = '';
-        this.writing = false;
-        this.searchProgress = '';
-        this.memoryProgress = '';
-        this.searches = [];
-        this.showQueries = false;
-        this.notice = issue || task.warning;
-        if (task.incompatible) {
-          this.assist = false;
-          this.notice = issue ? '服务不兼容记忆建议，已关闭。请手动重试，未自动重发。' :
-            '服务返回的记忆建议格式异常，已关闭建议。';
-        }
-        const usedWeb = task.usedWeb();
-        if (task.pauseMemory) {
-          this.memoryPaused = true;
-          this.notice += ' 当前连接已暂停记忆工具，保留本机目录。保存连接设置可恢复。';
-        }
-        if (task.pauseWeb) {
-          this.webPaused = true;
-          this.notice += ' 工具请求被拒绝，已暂停自动搜索。保存连接设置可恢复。';
-        }
-        if (!issue && !refused && !usedWeb && webCapable && permission === 'explicit') {
-          this.notice = '模型未调用搜索工具，本次回答未经联网核实。';
-        }
-        if (webCapable && (usedWeb || !tools || task.pauseWeb) && issue && issue !== '已停止生成。') {
-          this.searchFailure = 'failed';
-        }
-        if (result.trim()) {
-          const answer = new Turn('assistant', this.redact(result, issue.length > 0, key));
-          answer.successful = !issue && !refused;
-          answer.at = Date.now();
-          answer.mode = usedWeb ? 'search' : question.mode;
-          if (recall.estimate) {
-            answer.cost = recall.estimate;
-            answer.reads = tools?.reads ?? 0;
-            answer.recalled = recall.cards.map((c: RecallCard): string => c.id);
-            answer.noteIds = recall.selected.refs.map((ref: MemoryRef): string => ref.id + ':' + ref.version);
-          }
-          if (usedWeb) {
-            answer.search = task.searchInfo(answer.content, !!issue || refused);
-            if (answer.search?.interrupted) {
-              answer.successful = false;
-            }
-          }
-          this.turns = this.turns.concat([answer]);
-          this.commit();
-          if (!this.temporary && (this.engine || !usedWeb)) {
-            const badge = new ReplyMemory();
-            badge.index = this.turns.length - 1;
-            badge.refs = request.selected.refs;
-            if (!this.engine && badge.refs.length > 0) {
-              this.badges = this.badges.concat([badge]);
-            }
-            try {
-              if (this.engine) {
-                if (!this.hidden && epoch === this.lifecycle && this.history[0]?.id === this.current &&
-                  this.history[0]?.count === this.turns.length) {
-                  const plan = this.engine.learn(this.current, this.turns, this.config, key, tools);
-                  this.recordChange(plan, badge);
-                  if (tools?.written.length) {
-                    answer.written = tools.written.map((d: Topic): string => d.id + ':' + d.version);
-                    this.turns = this.turns.slice(0, -1).concat([answer]);
-                  }
-                  if (answer.successful && tools?.pending.length) {
-                    this.confirmTopics(tools.pending, this.current, badge.index);
-                  }
-                  this.engine.summarizer.recordContext(recall.estimate, tools?.reads ?? 0,
-                    (tools?.written.length ?? 0) + plan.changes.length);
-                }
-              } else {
-                this.recordChange(this.memory.finish(request, !issue && !refused, key, task.quotes), badge);
-              }
-            } catch {
-              this.memoryError = '本次自动学习未完成。';
-            }
-          }
-        }
-        key = '';
-        if (!this.searchFailure) {
-          this.searchedQuestion = '';
-        }
-      });
-      this.active = task;
-      task.searchStatus = (status: string, queries: string[]) => {
-        if (serial === this.sequence && this.writing && webCapable && !this.hidden) {
-          this.searchProgress = status;
-          this.searches = queries;
-          this.bottom();
-        }
-      };
-      task.memoryStatus = (value: string) => {
-        if (serial === this.sequence && this.writing && !this.hidden) {
-          this.memoryProgress = value;
-        }
-      };
-      task.start(this.config, key, this.turns, request.selected.context, !!request.evidence, webCapable, tools);
-    } catch {
+      const queued = this.tasks.enqueue(q, interrupt, key, !origin);
       key = '';
-      this.searchProgress = '';
-      this.active = undefined;
-      this.writing = false;
-      if (webCapable) {
-        this.searchFailure = 'failed';
+      await queued;
+      if (!this.temporary && this.current === q.thread) {
+        this.database?.resume(q.thread);
       }
-      this.notice = '网络请求未能启动，请检查配置。';
+      if (this.database && !this.temporary && !this.tasks.notifications.options.asked && !this.hidden) {
+        this.tasks.notifications.permission(true);
+      }
+    } catch {
+      if (this.current === q.thread && !this.draft) {
+        this.draft = message;
+        this.current = origin;
+      }
+      this.diskWarning = '未能提交消息，请检查连接和本机空间。';
+    } finally {
+      key = '';
+    }
+  }
+
+  private showQueue(): void {
+    this.editingId = '';
+    this.editingText = '';
+    this.queueError = '';
+    this.openPanel('queue');
+  }
+
+  private async saveEdit(): Promise<void> {
+    const id = this.current;
+    const ok = await this.tasks.edit(id, this.editingId, this.editingText);
+    if (this.current === id) {
+      this.queueError = ok ? '' : '未能更改。请检查消息、连接，或确认它是否已经发出。';
+      if (ok) {
+        this.editingId = '';
+        this.editingText = '';
+      }
+    }
+  }
+
+  private async resumeQueue(): Promise<void> {
+    if (!this.configured) {
+      this.settings();
+      return;
+    }
+    const ok = await this.tasks.continueQueue(this.current);
+    if (!ok) {
+      this.queueError = '请检查网络、原服务地址与接口协议，确认上次请求状态。';
+    } else {
+      this.closePanel();
+    }
+  }
+
+  private resolveUnknown(retry: boolean): void {
+    try {
+      if (retry && this.turns[this.unknown]?.role === 'user') {
+        this.onDraft(this.turns[this.unknown].content);
+      }
+      this.tasks.acknowledge(this.current);
+      this.closePanel();
+    } catch {
+      this.queueError = '状态暂时无法更新。';
     }
   }
 
@@ -1577,21 +2052,21 @@ struct Index {
     Row() {
       Button({ type: ButtonType.Circle }) {
         Image($r('app.media.menu')).width(23).height(23).fillColor($r('app.color.ink'))
-      }.width(44).height(44).backgroundColor($r('app.color.launch_background')).accessibilityText('历史对话')
-      .enabled(!this.writing && !this.temporary).onClick(() => { this.panel = 'history'; })
+      }.width(44).height(44).padding(0).backgroundColor($r('app.color.launch_background')).accessibilityText('历史对话')
+      .enabled(!this.temporary).onClick(() => this.openPanel('history'))
       Column({ space: 1 }) {
         Text(this.temporary ? '临时聊天  ﹀' : '墨聊  ﹀').fontSize(17).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
         Text(usesHighReasoning(this.config.model) ? this.config.model + ' · high' : (this.config.model || '设置模型'))
           .fontSize(12).fontColor($r('app.color.secondary')).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-      }.layoutWeight(1).padding(5).enabled(!this.writing).onClick(() => this.settings())
+      }.layoutWeight(1).padding(5).onClick(() => this.settings())
       if (this.temporary) {
-        Button('结束').fontSize(14).height(40).enabled(!this.writing).backgroundColor($r('app.color.surface'))
+        Button('结束').fontSize(14).height(40).backgroundColor($r('app.color.surface'))
           .fontColor($r('app.color.ink')).onClick(() => this.leaveTemporary())
       } else {
         Button({ type: ButtonType.Circle }) {
           Image($r('app.media.compose')).width(23).height(23).fillColor($r('app.color.ink'))
-        }.width(44).height(44).backgroundColor($r('app.color.launch_background')).accessibilityText('新对话')
-        .enabled(!this.writing).onClick(() => this.newChat())
+        }.width(44).height(44).padding(0).backgroundColor($r('app.color.launch_background')).accessibilityText('新对话')
+        .onClick(() => this.newChat())
       }
     }.width('100%').height(60).padding({ left: 8, right: 8 })
   }
@@ -1622,7 +2097,7 @@ struct Index {
   MemoryBadge(change: ChangeSet) {
     Button('已更新保存的记忆  ⌄').fontSize(13).height(34)
       .backgroundColor($r('app.color.surface')).fontColor($r('app.color.ink'))
-      .accessibilityText('已更新保存的记忆，查看或撤销').enabled(!this.writing)
+      .accessibilityText('已更新保存的记忆，查看或撤销')
       .onClick(() => this.showChange(change))
   }
 
@@ -1634,7 +2109,7 @@ struct Index {
       }
       if (badge.refs.length > 0 && !this.engine) {
         Button('本次附带的记忆 · ' + badge.refs.length + '  ›').fontSize(12).height(32)
-          .backgroundColor(Color.Transparent).fontColor($r('app.color.secondary')).enabled(!this.writing)
+          .backgroundColor(Color.Transparent).fontColor($r('app.color.secondary'))
           .onClick(() => this.showRefs(badge.refs))
       }
     }, (item: ReplyMemory): string => item.index.toString() + '-' + item.change.saved)
@@ -1650,6 +2125,8 @@ struct Index {
             .fontSize(14).lineHeight(22).fontColor($r('app.color.secondary')).textAlign(TextAlign.Center).margin({ left: 36, right: 36 })
         }
       }.layoutWeight(1).width('100%').justifyContent(FlexAlign.Center)
+        .padding({ left: this.petPrefs.enabled && this.petPrefs.dock === 'left' ? this.petPrefs.size + 4 : 0,
+          right: this.petPrefs.enabled && this.petPrefs.dock === 'right' ? this.petPrefs.size + 4 : 0 })
     } else {
       List({ space: 22, scroller: this.scroller }) {
         ForEach(this.turns, (turn: Turn, index: number) => {
@@ -1659,17 +2136,21 @@ struct Index {
                 Text(turn.content).fontSize(16).lineHeight(24).fontColor($r('app.color.ink')).copyOption(CopyOptions.LocalDevice)
                   .backgroundColor($r('app.color.surface')).borderRadius(21).padding({ left: 16, right: 16, top: 10, bottom: 10 })
                   .constraintSize({ maxWidth: '86%' })
+                  .onAreaChange((old: Area, area: Area) => {
+                    this.widths.set(this.current + '/' + index, Number(area.width));
+                    this.scheduleField();
+                  })
               }.width('100%').justifyContent(FlexAlign.End)
             } else {
               Column({ space: 6 }) {
                 this.ReplyDetails(index)
                 if (turn.written?.length && !this.temporary) {
-                  Button('已更新 ' + turn.written.length + ' 条记忆  ›').fontSize(13).height(32).enabled(!this.writing)
+                  Button('已更新 ' + turn.written.length + ' 条记忆  ›').fontSize(13).height(32)
                     .backgroundColor($r('app.color.surface')).fontColor($r('app.color.source'))
                     .onClick(() => this.openWritten(turn))
                 }
                 if (turn.cost && !this.temporary) {
-                  Button(turn.reads ? '已查阅记忆  ›' : '已附带记忆目录  ›').fontSize(13).height(32).enabled(!this.writing)
+                  Button(turn.reads ? '已查阅记忆  ›' : '已附带记忆目录  ›').fontSize(13).height(32)
                     .backgroundColor($r('app.color.surface')).fontColor($r('app.color.source'))
                     .onClick(() => this.explore('refs', '', turn))
                 }
@@ -1685,7 +2166,7 @@ struct Index {
                   this.Reply(turn.content)
                 }
                 if (turn.successful === false) {
-                  Text('未完成 · 不计入上下文').fontSize(12).fontColor($r('app.color.secondary'))
+                  Text(turn.interrupted === 'cut' ? '已被打断 · 仅供插话参考' : '未完成 · 不计入上下文').fontSize(12).fontColor($r('app.color.secondary'))
                 }
               }
             }
@@ -1718,12 +2199,40 @@ struct Index {
             }.width('100%')
           }
         }
-      }.layoutWeight(1).width('100%').padding({ top: 12, bottom: 12, left: 20, right: 20 })
+      }.layoutWeight(1).width('100%').padding({ top: 12, bottom: 12,
+        left: this.petPrefs.enabled && this.petPrefs.dock === 'left' ? this.petPrefs.size + 4 : 20,
+        right: this.petPrefs.enabled && this.petPrefs.dock === 'right' ? this.petPrefs.size + 4 : 20 })
+        .onAreaChange((oldArea: Area, area: Area) => { this.listHeight = Number(area.height); this.scheduleField(); })
+        .onScrollIndex((first: number) => { this.anchor = Math.max(0, first); })
+        .onTouch((event: TouchEvent) => {
+          if (event.type === TouchType.Down) {
+            this.gestureScroll = true;
+            this.updateField(true);
+            clearTimeout(this.scrollTimer);
+          } else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+            this.gestureScroll = false;
+            this.scheduleField();
+          }
+        })
+        .onDidScroll((offset: number, state: ScrollState) => {
+          if (state === ScrollState.Fling) {
+            this.gestureScroll = true;
+          }
+          this.trackScroll(offset);
+        })
+        .onScrollStop(() => { this.gestureScroll = false; this.scheduleField(); })
+        .onReachEnd(() => {
+          if (this.gestureScroll) {
+            this.follow = true;
+            this.tasks.state(this.current).follow = true;
+            this.tasks.markRead(this.current);
+          }
+        })
     }
   }
 
   @Builder
-  Composer() {
+  InputExtras() {
     Column({ space: 8 }) {
       if (this.localChange.saved && !this.temporary) {
         this.MemoryBadge(this.localChange)
@@ -1739,22 +2248,162 @@ struct Index {
           Blank()
         }.width('100%')
       }
-      Row({ space: 6 }) {
-        TextArea({ text: this.draft, placeholder: '给墨聊发消息' }).layoutWeight(1)
-          .fontSize(16).fontColor($r('app.color.ink')).placeholderColor('#888888').backgroundColor(Color.Transparent)
-          .padding({ top: 10, bottom: 10, left: 12, right: 2 }).constraintSize({ minHeight: 42, maxHeight: 128 })
-          .onChange((value: string) => { this.draft = value; })
-        Button({ type: ButtonType.Circle }) {
-          Image(this.writing ? $r('app.media.stop') : $r('app.media.send')).width(22).height(22).fillColor($r('app.color.launch_background'))
-        }.backgroundColor($r('app.color.ink')).height(40).width(40)
-        .accessibilityText(this.writing ? '停止生成' : '发送').onClick(() => this.submit())
-      }.backgroundColor($r('app.color.surface')).borderRadius(28).width('100%').padding(7).alignItems(VerticalAlign.Bottom)
+      if (!this.follow && this.turns.length) {
+        Button('↓  返回最新消息').height(36).fontSize(13).fontColor($r('app.color.ink'))
+          .backgroundColor($r('app.color.surface')).onClick(() => this.bottom(true))
+      }
+      if (this.queue.length || this.unknown >= 0) {
+        Row({ space: 10 }) {
+          Text(this.unknown >= 0 ? '上次请求结果未知' :
+            (this.pausedQueue ? '队列暂停' : '待发送 ' + this.queue.length)).fontSize(13)
+            .fontColor(this.pausedQueue || this.unknown >= 0 ? $r('app.color.warning') : $r('app.color.source'))
+          Text(this.queue[0]?.text ?? '点击查看').fontSize(13).maxLines(1).layoutWeight(1)
+            .fontColor($r('app.color.secondary')).textOverflow({ overflow: TextOverflow.Ellipsis })
+          Text('管理  ›').fontSize(13).fontColor($r('app.color.ink'))
+        }.width('100%').height(38).padding({ left: 12, right: 12 }).borderRadius(16)
+          .backgroundColor($r('app.color.surface')).onClick(() => this.showQueue())
+      }
+    }.width('100%').padding({
+      left: this.petPrefs.enabled && this.petPrefs.dock === 'left' ? this.petPrefs.size + 4 : 14,
+      right: this.petPrefs.enabled && this.petPrefs.dock === 'right' ? this.petPrefs.size + 4 : 14
+    }).onAreaChange((old: Area, area: Area) => {
+      this.extraHeight = Number(area.height);
+      this.scheduleField();
+    })
+  }
+
+  @Builder
+  InputBar() {
+    Column({ space: 8 }) {
+      Composer({ text: this.draft, writing: this.writing, canInterrupt: this.canInterrupt, haptics: this.haptics,
+        onDraft: (value: string) => this.onDraft(value),
+        onSend: (interrupt: boolean) => { this.submit('', interrupt); },
+        onStop: () => this.tasks.stop(this.current)
+      })
       if (this.vaultBusy) {
         Text('正在准备本机数据…').fontSize(13).fontColor($r('app.color.secondary'))
       } else if (!this.configured) {
         Text('连接你的模型  ›').fontSize(13).fontColor($r('app.color.secondary')).padding(4).onClick(() => this.settings())
       }
     }.width('100%').padding({ left: 14, right: 14, top: 6, bottom: 14 })
+      .onAreaChange((old: Area, area: Area) => {
+        this.screenWidth = Number(area.width);
+        this.composerY = Number(area.position.y);
+        this.updateField();
+      })
+  }
+
+  @Builder
+  TaskPanel() {
+    Column({ space: 14 }) {
+      Row() {
+        Text('任务管理').fontSize(23).fontColor($r('app.color.ink')).fontWeight(FontWeight.Medium)
+        Blank()
+        Button('关闭').fontSize(14).fontColor($r('app.color.secondary')).backgroundColor(Color.Transparent)
+          .onClick(() => this.closePanel())
+      }.width('100%')
+      Text('最多同时回答 3 段对话。同一对话的消息会依次发送。')
+        .fontSize(14).lineHeight(21).width('100%').fontColor($r('app.color.secondary'))
+      if (!this.taskRows.length) {
+        Text('暂时没有进行中的任务和未读回复').fontSize(15).fontColor($r('app.color.secondary')).margin({ top: 50 })
+      }
+      List({ space: 10 }) {
+        ForEach(this.taskRows, (row: TaskRow) => {
+          ListItem() {
+            Row({ space: 8 }) {
+              Column({ space: 7 }) {
+                Text(row.title).fontColor($r('app.color.ink')).fontSize(16).maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                Text(this.statusOf(row.id, this.taskRows)).fontSize(13)
+                  .fontColor(row.paused ? $r('app.color.warning') : $r('app.color.source'))
+              }.alignItems(HorizontalAlign.Start).layoutWeight(1).onClick(() => this.showTask(row.id))
+              if (row.active) {
+                Button('停止').fontSize(13).fontColor($r('app.color.warning')).backgroundColor(Color.Transparent)
+                  .onClick(() => this.tasks.stop(row.id))
+              }
+              Button(row.waiting && !row.unread ? '队列' : '查看').fontSize(13)
+                .fontColor($r('app.color.ink')).backgroundColor($r('app.color.launch_background'))
+                .onClick(() => {
+                  this.showTask(row.id);
+                  if (row.waiting && !row.unread && this.current === row.id) {
+                    this.showQueue();
+                  }
+                })
+            }.width('100%').padding(14).backgroundColor($r('app.color.surface')).borderRadius(18)
+          }
+        }, (row: TaskRow): string => row.id + row.status + '-' + row.waiting + '-' + row.unread)
+      }.layoutWeight(1).width('100%')
+      Button('桌宠与通知设置').width('100%').backgroundColor($r('app.color.surface')).fontColor($r('app.color.ink'))
+        .onClick(() => this.openPanel('pet'))
+    }.width('100%').height('100%').padding(20).backgroundColor($r('app.color.launch_background'))
+  }
+
+  @Builder
+  QueuePanel() {
+    Column({ space: 12 }) {
+      Row() {
+        Text('发送队列').fontSize(22).fontWeight(FontWeight.Medium).fontColor($r('app.color.ink'))
+        Blank()
+        Button('返回').fontColor($r('app.color.secondary')).backgroundColor(Color.Transparent).onClick(() => this.closePanel())
+      }.width('100%')
+      if (this.unknown >= 0) {
+        Column({ space: 8 }) {
+          Text('上次请求的执行结果未知').width('100%').fontSize(16).fontColor($r('app.color.warning'))
+          Text('没有自动重发。再次发送可能产生额外费用。').width('100%').fontSize(14).fontColor($r('app.color.secondary'))
+          Row({ space: 10 }) {
+            Button('跳过这条').fontSize(14).onClick(() => this.resolveUnknown(false))
+              .backgroundColor($r('app.color.launch_background')).fontColor($r('app.color.ink'))
+            Button('放回输入框').fontSize(14).enabled(!this.draft.trim()).onClick(() => this.resolveUnknown(true))
+              .backgroundColor($r('app.color.ink')).fontColor($r('app.color.launch_background'))
+          }.width('100%')
+        }.width('100%').padding(14).backgroundColor($r('app.color.surface')).borderRadius(16)
+      }
+      if (this.pausedQueue || this.queueError) {
+        Text(this.queueError || this.pausedQueue).fontSize(14).fontColor($r('app.color.warning')).width('100%')
+      }
+      if (this.editingId) {
+        TextArea({ text: this.editingText }).fontColor($r('app.color.ink')).backgroundColor($r('app.color.surface'))
+          .fontSize(16).constraintSize({ minHeight: 80, maxHeight: 148 }).onChange((text: string) => { this.editingText = text; })
+        Row({ space: 10 }) {
+          Button('取消').backgroundColor($r('app.color.surface')).fontColor($r('app.color.ink'))
+            .onClick(() => { this.editingId = ''; this.editingText = ''; })
+          Button('保存修改').enabled(!!this.editingText.trim()).fontColor($r('app.color.launch_background'))
+            .backgroundColor($r('app.color.ink')).onClick(() => { this.saveEdit(); })
+        }.width('100%').justifyContent(FlexAlign.End)
+      }
+      List({ space: 12 }) {
+        ForEach(this.queue, (item: QueueMessage, i: number) => {
+          ListItem() {
+            Column({ space: 8 }) {
+              Row() {
+                Text((i + 1) + '  ·  ' + item.config.model).fontSize(13).fontColor($r('app.color.secondary'))
+                  .layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                Button('编辑').fontSize(13).fontColor($r('app.color.source')).backgroundColor(Color.Transparent)
+                  .onClick(() => { this.editingId = item.id; this.editingText = item.text; this.queueError = ''; })
+                Button('撤回').fontSize(13).fontColor($r('app.color.warning')).backgroundColor(Color.Transparent)
+                  .onClick(() => {
+                    if (this.tasks.withdraw(this.current, item.id)) {
+                      if (this.editingId === item.id) {
+                        this.editingId = '';
+                        this.editingText = '';
+                      }
+                    } else {
+                      this.queueError = '这条消息已经开始发送或无法撤回。';
+                    }
+                  })
+              }.width('100%')
+              Text(item.text).fontSize(16).lineHeight(24).fontColor($r('app.color.ink')).width('100%')
+            }.width('100%').padding(14).backgroundColor($r('app.color.surface')).borderRadius(16)
+          }
+        }, (item: QueueMessage, i: number): string => item.id + '-' + i + item.text)
+      }.layoutWeight(1).width('100%')
+      if (this.queue.length && this.pausedQueue && this.unknown < 0 && !this.writing) {
+        Button('继续队列').width('100%').height(46).backgroundColor($r('app.color.ink'))
+          .fontColor($r('app.color.launch_background')).onClick(() => { this.resumeQueue(); })
+      } else if (!this.queue.length && this.unknown < 0) {
+        Text('没有待发送的消息').fontColor($r('app.color.secondary')).fontSize(14)
+      }
+    }.width('100%').height('100%').padding(20).backgroundColor($r('app.color.launch_background'))
   }
 
   @Builder
@@ -1778,19 +2427,31 @@ struct Index {
           ForEach(this.history, (item: Thread) => {
             ListItem() {
               Row() {
-                Text(item.title).layoutWeight(1).fontSize(15).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-                  .padding(12).fontColor($r('app.color.ink')).onClick(() => this.selectThread(item))
+                Column({ space: 4 }) {
+                  Text(item.title).fontSize(15).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .fontColor($r('app.color.ink'))
+                  if (this.statusOf(item.id, this.taskRows)) {
+                    Text(this.statusOf(item.id, this.taskRows)).fontSize(12).fontColor($r('app.color.source')).maxLines(1)
+                  }
+                }.layoutWeight(1).alignItems(HorizontalAlign.Start).padding({ left: 10, right: 4 })
+                  .onClick(() => this.selectThread(item))
                 if (this.memoryReady && this.scope.enabled && this.scope.history && !this.paused) {
                   Button('加入记忆').fontSize(12).fontColor($r('app.color.source')).backgroundColor(Color.Transparent)
                     .onClick(() => this.offerHistory(item))
                 }
                 Button('删除').fontSize(12).fontColor($r('app.color.secondary')).backgroundColor(Color.Transparent)
                   .onClick(() => this.deleteThread(item.id))
-              }.height(48).width('100%').borderRadius(14).backgroundColor(item.id === this.current ? $r('app.color.surface') : $r('app.color.launch_background'))
+              }.height(56).width('100%').borderRadius(14).backgroundColor(item.id === this.current ? $r('app.color.surface') : $r('app.color.launch_background'))
             }
-          }, (item: Thread): string => item.id)
+          }, (item: Thread): string => item.id + this.statusOf(item.id, this.taskRows) + (item.id === this.current) + item.title)
         }.width('100%').layoutWeight(1)
-        Divider().color('#ECECEC')
+        Divider().color($r('app.color.surface'))
+        Row({ space: 8 }) {
+          Button(this.unreadCount ? '任务 · ' + this.unreadCount + ' 新' : '任务管理').layoutWeight(1).fontSize(14)
+            .backgroundColor($r('app.color.surface')).fontColor($r('app.color.source')).onClick(() => this.openPanel('tasks'))
+          Button('桌宠与通知').layoutWeight(1).fontSize(14).backgroundColor($r('app.color.surface'))
+            .fontColor($r('app.color.ink')).onClick(() => this.openPanel('pet'))
+        }.width('100%')
         Button('个性化  ·  管理记忆').width('100%').backgroundColor($r('app.color.surface')).fontColor($r('app.color.ink'))
           .onClick(() => this.openMemory())
         Button('模型与连接设置').width('100%').backgroundColor($r('app.color.surface')).fontColor($r('app.color.ink'))
@@ -1920,11 +2581,32 @@ struct Index {
       Column() {
         this.HeaderBar()
         this.Messages()
-        this.Composer()
+        this.InputExtras()
+        if (this.petPrefs.enabled && (this.turns.length || this.localChange.saved) &&
+          this.petPrefs.dock !== 'left' && this.petPrefs.dock !== 'right') {
+          Row().height(this.petPrefs.size).width('100%').hitTestBehavior(HitTestMode.None)
+        }
+        this.InputBar()
       }.width('100%').height('100%').backgroundColor($r('app.color.launch_background'))
         .enabled(this.panel === '' && !this.vaultBusy).visibility(this.panel === 'settings' || this.panel === 'memory' || this.panel === 'recall' || this.panel === 'sources' ? Visibility.Hidden : Visibility.Visible)
+      if (this.petReady && this.petPrefs.enabled && !this.panel) {
+        PetLayer({ controller: this.tasks.pet, field: this.petField, petSize: this.petPrefs.size, onEnvelope: () => this.envelope() })
+      }
       if (this.panel === 'history') {
         this.HistoryDrawer()
+      } else if (this.panel === 'pet') {
+        PetSettings({ prefs: this.petPrefs, alerts: this.alertPrefs, allowed: this.allowedNotifications,
+          warning: this.petWarning, visible: this.petVisible, onClose: () => this.closePanel(),
+          onSave: (prefs: PetPreferences, alerts: NotificationOptions, reset: boolean) => {
+            this.savePreferences(prefs, alerts, reset);
+          },
+          onSystem: () => { this.notificationAccess(true); },
+          onPermission: () => { this.notificationAccess(false, true); }
+        })
+      } else if (this.panel === 'tasks') {
+        this.TaskPanel()
+      } else if (this.panel === 'queue') {
+        this.QueuePanel()
       } else if (this.panel === 'settings') {
         Column() {
           this.SettingsPage()

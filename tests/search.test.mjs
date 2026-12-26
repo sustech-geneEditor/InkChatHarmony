@@ -585,14 +585,14 @@ test('an unsupported evidence claim cannot create a citation or inject a second 
   assert.equal(x.requests.length,3);
 });
 
-test('stop, background and deadline during hosted search invalidate all pending continuations',async ctx=>{
+test('stop, background quota exhaustion and deadline during hosted search invalidate all pending continuations',async ctx=>{
   const {p,x,send}=await autoSession(ctx);
   for(const kind of ['stop','timeout','hide']) {
     const n=x.requests.length;
     await deliver(await send('那它呢？'),invoked());
     const event=x.requests.at(-1);
     event.dataReceive(new TextEncoder().encode(active+delta('中间资料')).buffer);
-    if(kind==='hide')p.onPageHide();
+    if(kind==='hide'){p.onPageHide();assert(!event.destroyed && p.writing);x.bg.current();}
     else if(kind==='timeout')p.active.abort('本轮已超过 180 秒，已停止。');
     else await p.submit();
     assert(event.destroyed && !p.writing && !p.searchProgress && !p.searches.length);

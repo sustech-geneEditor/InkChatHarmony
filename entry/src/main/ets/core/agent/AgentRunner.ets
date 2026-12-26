@@ -1,3 +1,4 @@
+import { redactReply } from '../tasks/TaskTypes';
 import { Settings, Turn, conversationInput, usesHighReasoning } from '../Chat';
 import { Transport } from '../Transport';
 import { SearchInfo } from '../WebSearch';
@@ -43,6 +44,9 @@ export class AgentRunner {
   private active?: Transport;
   private executing?: AgentTool;
   private config: Settings = new Settings();
+  // This value belongs only to the in-flight response filter. A continuation always
+  // obtains a fresh grant from its owner, including a hosted web search.
+  authorize?: (kind: string, send: (key: string) => void) => void;
   private key: string = '';
   private started: number = 0;
   private timer: number = -1;
@@ -95,6 +99,32 @@ export class AgentRunner {
       this.request();
     } catch {
       this.abort('无法启动模型请求，请检查设置。');
+    }
+  }
+
+  protects(value: string): boolean {
+    return !!this.key && value.includes(this.key);
+  }
+
+  private next(kind: string, send: (key: string) => void): void {
+    if (this.closed) {
+      return;
+    }
+    const resume = (key: string): void => {
+      if (!this.closed) {
+        this.key = key;
+        try {
+          send(key);
+        } catch {
+          this.abort('未能启动后续请求。');
+        }
+      }
+    };
+    if (this.authorize) {
+      this.key = '';
+      this.authorize(kind, resume);
+    } else {
+      resume(this.key);
     }
   }
 
@@ -160,11 +190,11 @@ export class AgentRunner {
   private async invoke(call: AgentItem): Promise<void> {
     if (this.memory && call.name !== 'search_web') {
       const writing = call.name === 'save_memory' || call.name === 'update_memory';
-      this.memoryStatus(writing ? '正在整理记忆…' : '正在查找记忆…');
+      this.memoryStatus(writing ? '正在整理记忆…' : (call.name === 'search_history' ? '正在查找历史…' : '正在查找记忆…'));
       const output = this.memory.execute(call.name ?? '', call.arguments ?? '', this.usedWeb());
       const item: AgentItem = { type: 'function_call_output', call_id: call.call_id, output: output };
       this.input.push(item);
-      this.request();
+      this.next('model', () => this.request());
       return;
     }
     this.memoryStatus('');
@@ -178,15 +208,14 @@ export class AgentRunner {
       if (cached) {
         output = cached;
       } else {
-        this.executing = tool;
-        this.queries.push(args.query);
-        this.searchStatus(this.queries.length === 1 ? '正在搜索网页…' : '正在补充查证…', this.queries.slice());
-        let result: ToolResult;
-        try {
-          result = await tool.execute(args, { config: this.config, key: this.key });
-        } catch {
-          result = new ToolResult();
-        }
+        const result = await new Promise<ToolResult>((resolve) => {
+          this.next('web', (secret: string) => {
+            this.executing = tool;
+            this.queries.push(args.query);
+            this.searchStatus(this.queries.length === 1 ? '正在搜索网页…' : '正在补充查证…', this.queries.slice());
+            tool.execute(args, { config: this.config, key: secret }).then(resolve).catch(() => resolve(new ToolResult()));
+          });
+        });
         if (this.closed) {
           return;
         }
@@ -207,7 +236,7 @@ export class AgentRunner {
     if (this.queries.length) {
       this.searchStatus('正在整理资料…', this.queries.slice());
     }
-    this.request();
+    this.next('model', () => this.request());
   }
 
   usedWeb(): boolean {
@@ -223,8 +252,8 @@ export class AgentRunner {
       if (text) {
         this.memoryStatus('');
       }
-      this.lastText = text;
-      this.progress(text);
+      this.lastText = redactReply(text, this.key, true);
+      this.progress(this.lastText);
     }
   }
 
@@ -232,7 +261,7 @@ export class AgentRunner {
     this.abort('已停止生成。');
   }
 
-  private abort(reason: string): void {
+  abort(reason: string): void {
     if (this.closed) {
       return;
     }
@@ -250,11 +279,14 @@ export class AgentRunner {
     clearTimeout(this.timer);
     this.active = undefined;
     this.executing = undefined;
+    const safeText = redactReply(text, this.key, !!error || !!this.cancelled);
     this.key = '';
+    this.authorize = undefined;
+    this.memory = undefined;
     this.input = [];
     this.cache.clear();
     this.queries = [];
     this.lastText = '';
-    this.complete(text, this.cancelled || error, refused);
+    this.complete(safeText, this.cancelled || error, refused);
   }
 }

@@ -1,5 +1,6 @@
 {
   "color": [
+    { "name": "send_disabled", "value": "#ADADAD" },
     { "name": "launch_background", "value": "#FFFFFF" },
     { "name": "ink", "value": "#171717" },
     { "name": "secondary", "value": "#656565" },

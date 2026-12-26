@@ -129,7 +129,35 @@ export function runtime(ui = false, v2 = false) {
       };
     }
   };
+  state.bg = { duration:180000, grants:0, releases:[], active:true, fail:false, current:null, nowLeft:null };
+  state.notifications = [];
+  state.cancelled = [];
+  state.permission = true;
   const kit = {
+    commonEventManager:{Support:{COMMON_EVENT_SCREEN_OFF:'off',COMMON_EVENT_SCREEN_LOCKED:'locked'},
+      async createSubscriber(){return {}},subscribe(_,cb){state.onScreen=cb},unsubscribe(){state.onScreen=null}},
+    power:{isActive:()=>state.bg.active},
+    backgroundTaskManager:{
+      requestSuspendDelay(reason,cb){
+        state.bg.grants++;
+        if (state.bg.fail) throw new Error('denied');
+        state.bg.current=cb;
+        return {requestId:state.bg.grants, actualDelayTime:state.bg.duration};
+      },
+      async getRemainingDelayTime(){if (state.bg.remainingFail) throw new Error('expired');return state.bg.nowLeft??state.bg.duration},
+      cancelSuspendDelay(id){state.bg.releases.push(id)}
+    },
+    notificationManager:{
+      SlotType:{SOCIAL_COMMUNICATION:1},ContentType:{NOTIFICATION_CONTENT_BASIC_TEXT:1},
+      async requestEnableNotification(){state.permissionAsked=true},
+      async isNotificationEnabled(){return state.permission},
+      async openNotificationSettings(){state.openedSettings=true},
+      async publish(req){if(state.throttle) throw new Error('rate');state.notifications.push(req)},
+      async cancel(id){state.cancelled.push(id)}
+    },
+    wantAgent:{OperationType:{START_ABILITY:1},WantAgentFlags:{CONSTANT_FLAG:4,UPDATE_PRESENT_FLAG:3},
+      async getWantAgent(info){return info}},
+    LengthMetrics:{vp:n=>n}, ScrollAlign:{START:0},
     hilog:{info(){},error(){},warn(...args){state.lastWarning=args}},
     relationalStore, intelligence:{ModelVersion:{BASIC_MODEL:1},async getTextEmbeddingModel(){
       if(!state.embed) fault(801);
@@ -161,16 +189,18 @@ export function runtime(ui = false, v2 = false) {
       const decoder = new TextDecoder();
       return { decodeToString(bytes, options) { return decoder.decode(bytes, options); } };
     } } },
-    getContext: () => ({filesDir:folder, openLink: async url=>state.visits.push(url)}), Scroller: class { scrollEdge() {} scrollToIndex(n) { state.pos=n; } },
+    getContext: () => ({filesDir:folder, openLink: async url=>state.visits.push(url)}), Scroller: class { scrollEdge() {state.bottoms=(state.bottoms??0)+1} scrollToIndex(n) { state.pos=n; } getItemRect(){return state.rect??{y:0,height:0}} isAtEnd(){return !!state.atEnd} },
     Edge: {Bottom:0}, AlertDialog: {show(cfg) { state.dialogs.push(cfg); } },
     promptAction: { showToast() {} }
   };
   const names = ['MemoryProposals','WebSearch','Chat','CredentialStore','Snapshot','Archive','Transport','MemoryPolicy','MemoryStore',
-    'MemoryDatabase','MemoryLearner','MemoryBook','tools/MemorySession','LocalVectors','MemoryRetriever','MemorySummarizer','MemoryEngine','Formula',
+    'tasks/TaskSchema','MemoryDatabase','MemoryLearner','MemoryBook','tools/MemorySession','LocalVectors','MemoryRetriever','MemorySummarizer','MemoryEngine','Formula',
     'agent/AgentTypes','agent/ToolRegistry','agent/ToolCallReader','agent/ToolPolicy','agent/SearchEvidence',
-    'tools/WebSearchTool','agent/AgentRunner'];
+    'tools/WebSearchTool','tasks/TaskTypes','agent/AgentRunner','tasks/TaskJournal','tasks/BackgroundManager',
+    'tasks/NotificationManager','pet/PetSprites','pet/PetPhysics','pet/PetPreferences','pet/PetController','tasks/TaskManager','tasks/TaskRow'];
   const source = names.map(core).join('\n');
-  const page = ui ? read('pages/Index').split('  @Builder')[0].replace(/^import [^;]+;\s*/gm, '')
+  const layout = read('pages/PetLayer').split('export class PetLayout')[1].split('// Paint')[0];
+  const page = ui ? 'class PetLayout' + layout + read('pages/Index').split('  @Builder')[0].replace(/^import [^;]+;\s*/gm, '')
     .replace(/@Entry\s*@Component\s*struct Index \{/, 'class Index {').replace(/@State /g,'') + '\n}' : '';
   const panel = ui ? read('pages/MemoryPanel').split('  @Builder')[0].replace(/^import [^;]+;\s*/gm,'')
     .replace(/@Component\s*export struct MemoryPanel \{/, 'class MemoryPanel {')
@@ -180,6 +210,9 @@ export function runtime(ui = false, v2 = false) {
     'noteError,characterCount,normalizedNote,MemoryRef,matchesNote,SearchInfo,SearchReader,publicHost,searchSpans,' +
     'restoreSearch,searchLabel,CredentialStore,validConnectionId,endpoint,MemoryDatabase,MemoryLearner,MemoryBook,Topic,MemorySession,skipMemory,skipSave,' +
     'LocalVectors,MemoryEngine,MemorySummarizer,MemoryRetriever,RecallPlan,tokenEstimate,recallSafe,memoryDay,' +
+    'PetPhysics,PetController,PetRect,PetPreferences,cleanPreferences,loadPet,savePet,PET_ACTIONS,PET_NAMES,drawPet,drawRail,PET_COLORS,' +
+    'QueueMessage,ChatTask,TaskManager,TaskJournal,ConversationState,MessageQueue,TEMPORARY_ID,bindTasks,ReplyLink,TaskEvents,' +
+    'BackgroundManager,NotificationManager,NotificationOptions,quietAt,redactReply,canStoreText,interruptionText,' +
     'formulaScript,hasFormula,formulaPieces,publicQuery,webPermission,AgentRunner,ToolCallReader,SearchEvidence' + (ui ? ',Index,MemoryPanel':'');
   const init = new Function(...Object.keys(kit), convert(source + '\n' + page + '\n' + panel) + '\nreturn {' + api + '};');
   const classes = init(...Object.values(kit));
@@ -215,10 +248,13 @@ export async function deliver(evt, text, code = 200, stride = 1) {
   const bytes = new TextEncoder().encode(text);
   for (let i = 0; i < bytes.length; i += stride) evt.dataReceive(bytes.slice(i, i + stride).buffer);
   evt.dataEnd();
-  await Promise.resolve();
+  // Drain the credential, continuation and journal microtasks, without advancing timers.
+  await flush();
 }
 
 export function successful(text = '这是离线回答。') {
   return 'data: ' + JSON.stringify({type:'response.output_text.delta',delta:text}) + '\n\n' +
     'data: ' + JSON.stringify({type:'response.completed',response:{status:'completed'}}) + '\n\n';
 }
+
+export async function flush() { for (let i=0; i<32; i++) await Promise.resolve(); }

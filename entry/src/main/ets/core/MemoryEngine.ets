@@ -41,7 +41,7 @@ export class MemoryEngine {
 
   // Commit evidence, the profile and the pending marker together. Never summarize migrated text.
   private index(thread: string, pos: number, user: Turn, answer: Turn, key: string, old: boolean,
-    blocked: string[], historyOnly: boolean, tools?: MemorySession): ChangeSet {
+    blocked: string[], historyOnly: boolean, tools?: MemorySession, original?: MemoryScope): ChangeSet {
     const learned = this.learner.index(thread, pos, user, answer, key, old, blocked, historyOnly);
     if (tools && learned.mid) {
       tools.commit(learned.mid);
@@ -55,7 +55,7 @@ export class MemoryEngine {
       learned.suggestions = learned.suggestions.filter((item: Suggestion): boolean =>
         !topics.some((d: Topic): boolean => d.content === item.text || (!!item.topic && classifyNote(d.content) === item.topic)));
     }
-    const plan = this.learner.apply(this.store, learned, key, old);
+    const plan = this.learner.apply(this.store, learned, key, old, original);
     if (plan.changes.length && !this.store.apply(plan, true)) {
       throw new Error('Cannot save learned memory');
     }
@@ -173,7 +173,7 @@ export class MemoryEngine {
     plan.estimate = tokenEstimate(plan.selected.context);
   }
 
-  async prepare(question: string, current: string, key: string, picked: string = '', agent: boolean = true): Promise<RecallPlan> {
+  async prepare(question: string, current: string, key: string, picked: string = '', agent: boolean = true, allowHistory: boolean = true): Promise<RecallPlan> {
     const result = new RecallPlan();
     result.limit = 800;
     if (!this.store.enabled() || skipMemory(question)) {
@@ -181,6 +181,7 @@ export class MemoryEngine {
     }
     const epoch = this.epoch;
     const scope = this.store.snapshot();
+    scope.history = scope.history && allowHistory;
     const space = this.db.space;
     const blocks = this.db.exclusions();
     const safe = (value: string): boolean => recallSafe(value, key, blocks);
@@ -228,7 +229,7 @@ export class MemoryEngine {
     return result;
   }
 
-  learn(thread: string, turns: Turn[], config: Settings, key: string, tools?: MemorySession): ChangeSet {
+  learn(thread: string, turns: Turn[], config: Settings, key: string, tools?: MemorySession, original?: MemoryScope): ChangeSet {
     const pos = turns.length - 2;
     const scope = this.store.snapshot();
     if (!this.store.enabled() || !scope.automatic || pos < 0 || !turns[pos + 1].successful ||
@@ -239,7 +240,7 @@ export class MemoryEngine {
     try {
       this.db.write(() => {
         plan = this.index(thread, pos, turns[pos], turns[pos + 1], key, false, this.db.exclusions(),
-          !!tools?.triedWrite || !!turns[pos + 1].search, tools);
+          !!tools?.triedWrite || !!turns[pos + 1].search, tools, original);
       });
     } catch {
       this.store.reload();

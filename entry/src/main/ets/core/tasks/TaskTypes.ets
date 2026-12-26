@@ -1,0 +1,237 @@
+import { util } from '@kit.ArkTS';
+import { Settings, Turn, tokenEstimate } from '../Chat';
+import type { AgentRunner } from '../agent/AgentRunner';
+import { RecallPlan } from '../MemoryRetriever';
+import { MemoryRef, MemoryScope } from '../MemoryPolicy';
+import { ChangeSet, MemoryRequest } from '../MemoryStore';
+import { MemorySession, PendingTopic } from '../tools/MemorySession';
+import { sensitiveSearch } from '../WebSearch';
+
+export const TEMPORARY_ID = '@incognito';
+export const MAX_RUNNING = 3;
+
+export function redactReply(text: string, key: string, partial: boolean): string {
+  if (!key) {
+    return text;
+  }
+  const clean = text.split(key).join('[密钥已隐藏]');
+  if (partial) {
+    for (let n = Math.min(clean.length, key.length - 1); n > 0; n--) {
+      if (clean.endsWith(key.slice(0, n))) {
+        return clean.slice(0, -n);
+      }
+    }
+  }
+  return clean;
+}
+
+// Keep the end of the visible answer, where the correction usually applies.
+export function interruptionText(text: string): string {
+  if (text.length <= 1500) {
+    return text;
+  }
+  let low = Math.max(0, text.length - 4500);
+  let high = text.length;
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2);
+    if (tokenEstimate(text.slice(mid)) > 1500) {
+      low = mid + 1;
+    } else {
+      high = mid;
+    }
+  }
+  return text.slice(low).replace(/^[\uDC00-\uDFFF]/, '');
+}
+
+export function canStoreText(text: string, key: string): boolean {
+  return (!key || !text.includes(key)) && !sensitiveSearch(text) &&
+    !/(?:api[ _-]?key|password|令牌|密码|密钥)\s*[:=：]\s*\S+/i.test(text);
+}
+
+export class QueueMessage {
+  id: string = util.generateRandomUUID(true);
+  text: string = '';
+  thread: string = '';
+  space: string = '';
+  connection: string = '';
+  config: Settings = new Settings();
+  order: number = 0;
+  web: boolean = false;
+  memory: boolean = false;
+  automatic: boolean = false;
+  history: boolean = false;
+  agent: boolean = false;
+  suggest: boolean = false;
+  picked: string = '';
+  // Only a reference to the original pair. Never serialize a request or replay.
+  cutAt: number = -1;
+}
+
+export class MessageQueue {
+  items: QueueMessage[] = [];
+  paused: string = '';
+
+  insert(item: QueueMessage): void {
+    this.items = item.cutAt >= 0 ? [item].concat(this.items) : this.items.concat([item]);
+  }
+
+  remove(id: string): void {
+    this.items = this.items.filter((q: QueueMessage): boolean => q.id !== id);
+  }
+
+  first(): QueueMessage | undefined {
+    return this.paused ? undefined : this.items[0];
+  }
+}
+
+export class ReplyMemory {
+  index: number = -1;
+  refs: MemoryRef[] = [];
+  change: ChangeSet = new ChangeSet();
+}
+
+export class MemoryPrompt {
+  pos: number = -1;
+  proposals: PendingTopic[] = [];
+  plan?: ChangeSet;
+}
+
+export class ChatTask {
+  item: QueueMessage;
+  runner?: AgentRunner;
+  turns: Turn[] = [];
+  partial: string = '';
+  stage: string = 'prepare';
+  started: number = Date.now();
+  question: number = -1;
+  checkpoint: number = 0;
+  deadline: number = -1;
+  notice: string = '';
+  webStatus: string = '';
+  memoryStatus: string = '';
+  searches: string[] = [];
+  stopping: string = '';
+  waiting?: () => void;
+  recall: RecallPlan = new RecallPlan();
+  request: MemoryRequest = new MemoryRequest();
+  scope: MemoryScope = new MemoryScope();
+  tools?: MemorySession;
+  http: number = 0;
+  began: boolean = false;
+  revoked: boolean = false;
+
+  constructor(item: QueueMessage) {
+    this.item = item;
+  }
+
+  input(): Turn[] {
+    const at = this.item.cutAt;
+    if (at < 0 || this.turns[at]?.role !== 'user') {
+      return this.turns;
+    }
+    const previous = this.turns[at + 1];
+    const visible = previous?.role === 'assistant' && previous.interrupted === 'cut' ?
+      interruptionText(previous.content) : '';
+    const prompt = '我在上一轮中途插话。以下引用是未完成的对话，仅供理解本次更正。\n原问题：' +
+      JSON.stringify(this.turns[at].content) + '\n已显示的部分回答（未完成）：' + JSON.stringify(visible) +
+      '\n本次插话：' + this.item.text;
+    return this.turns.slice(0, -1).concat([new Turn('user', prompt)]);
+  }
+}
+
+export class ReplyLink {
+  id: number = 0;
+  task: string = '';
+  thread: string = '';
+  pos: number = -1;
+}
+
+export class ConversationState {
+  id: string;
+  draft: string = '';
+  editing?: string;
+  anchor: number = 0;
+  offset: number = 0;
+  follow: boolean = true;
+  queue: MessageQueue = new MessageQueue();
+  active?: ChatTask;
+  unread: ReplyLink[] = [];
+  issue: string = '';
+  failure: string = '';
+  failedQuestion: string = '';
+  unknown: number = -1;
+  confirmations: MemoryPrompt[] = [];
+  badges: ReplyMemory[] = [];
+  // Temporary conversations and the legacy JSON reader have no SQL history.
+  volatileTurns: Turn[] = [];
+  revision: number = 0;
+
+  constructor(id: string) {
+    this.id = id;
+  }
+
+  label(): string {
+    if (this.active) {
+      return taskLabel(this.active.stage);
+    }
+    if (this.queue.paused || this.unknown >= 0) {
+      return this.unknown >= 0 ? '执行结果未知' : '已暂停';
+    }
+    if (this.queue.items.length) {
+      return '排队中';
+    }
+    if (this.failure) {
+      return '未完成';
+    }
+    if (this.unread.length) {
+      return this.unread.length + ' 条新回复';
+    }
+    return this.confirmations.length ? '记忆待确认' : '';
+  }
+}
+
+export function taskLabel(stage: string): string {
+  switch (stage) {
+    case 'prepare': return '准备中';
+    case 'web': return '联网中';
+    case 'history': return '查找历史';
+    case 'read': return '查阅记忆';
+    case 'note': return '整理记忆';
+    case 'write': return '生成中';
+    case 'saving': return '正在保存';
+    case 'suspended': return '等待回到前台';
+    default: return '思考中';
+  }
+}
+
+export class TaskEvent {
+  kind: string;
+  thread: string;
+  stage: string;
+  constructor(kind: string, thread: string, stage: string = '') {
+    this.kind = kind;
+    this.thread = thread;
+    this.stage = stage;
+  }
+}
+
+// Payloads deliberately contain no prompts, answer text or tool arguments.
+export class TaskEvents {
+  private listeners: Set<(event: TaskEvent) => void> = new Set<(event: TaskEvent) => void>();
+
+  listen(callback: (event: TaskEvent) => void): () => void {
+    this.listeners.add(callback);
+    return () => { this.listeners.delete(callback); };
+  }
+
+  emit(kind: string, thread: string, stage: string = ''): void {
+    const event = new TaskEvent(kind, thread, stage);
+    this.listeners.forEach((callback: (event: TaskEvent) => void) => {
+      try {
+        callback(event);
+      } catch {
+        // A disappearing view must never abort the runner or the commit.
+      }
+    });
+  }
+}

@@ -1,6 +1,6 @@
 import { MemoryDatabase } from './MemoryDatabase';
 import { MemoryStore, ChangeSet, Change } from './MemoryStore';
-import { automaticNotes, normalizedNote, noteError, Suggestion, Note } from './MemoryPolicy';
+import { automaticNotes, normalizedNote, noteError, Suggestion, Note, MemoryScope } from './MemoryPolicy';
 import { Turn } from './Chat';
 import { sensitiveSearch } from './WebSearch';
 
@@ -191,7 +191,7 @@ export class MemoryLearner {
     return result;
   }
 
-  apply(store: MemoryStore, result: Learned, key: string, old: boolean = false): ChangeSet {
+  apply(store: MemoryStore, result: Learned, key: string, old: boolean = false, original?: MemoryScope): ChangeSet {
     const empty = new ChangeSet();
     if (!result.suggestions.length || !store.enabled()) {
       return empty;
@@ -199,6 +199,12 @@ export class MemoryLearner {
     const scope = store.snapshot();
     const batch = result.suggestions.filter((s: Suggestion): boolean => {
       const prev = scope.notes.find((n: Note): boolean => !!s.topic && n.topic === s.topic);
+      if (original && s.topic) {
+        const before = original.notes.find((n: Note): boolean => n.topic === s.topic);
+        if (before?.id !== prev?.id || before?.version !== prev?.version) {
+          return false;
+        }
+      }
       if (!prev) {
         return true;
       }

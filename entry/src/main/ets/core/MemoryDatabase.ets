@@ -9,6 +9,7 @@ import { readMemory, ProfileStorage } from './MemoryStore';
 import { MemoryScope, Note, normalizedNote } from './MemoryPolicy';
 import { validConnectionId } from './CredentialStore';
 import { MemoryBook } from './MemoryBook';
+import { TASK_SCHEMA } from './tasks/TaskSchema';
 import { restoreSearch } from './WebSearch';
 
 const SCHEMA: string[] = [
@@ -61,6 +62,7 @@ function diskTurn(raw: Turn, old: boolean): Turn {
       t.cost = raw.cost;
       t.written = raw.written;
       t.reads = raw.reads;
+      t.interrupted = raw.interrupted;
     }
   }
   return t;
@@ -265,6 +267,16 @@ export class MemoryDatabase implements ProfileStorage {
     if (this.value('memorySchema') !== '3') {
       throw new Error('Unsupported memory format');
     }
+    if (!this.value('taskSchema')) {
+      this.step = 38;
+      this.write(() => {
+        TASK_SCHEMA.forEach((sql: string) => this.run(sql));
+        this.put('taskSchema', '1');
+      });
+    }
+    if (this.value('taskSchema') !== '1') {
+      throw new Error('Unsupported task format');
+    }
     // A committed marker is authoritative even if cleanup was interrupted. Never import twice.
     this.step = 35;
     if (this.value('cleanup') === 'needed' && this.value('schema') === '2') {
@@ -390,7 +402,11 @@ export class MemoryDatabase implements ProfileStorage {
     this.run('UPDATE messages SET body=? WHERE mid=?', [JSON.stringify(answer), id]);
   }
 
-  append(t: Thread): void {
+  resume(id: string): void {
+    this.put('resume', id);
+  }
+
+  append(t: Thread, navigate: boolean = true): void {
     this.write(() => {
       const saved = this.rows('SELECT space,n FROM conversations WHERE id=?', [t.id]);
       if (saved.length && saved[0][0] !== this.space) {
@@ -406,7 +422,9 @@ export class MemoryDatabase implements ProfileStorage {
         const turn = diskTurn(t.turns[i], false);
         this.insert(t.id, i, turn, turn.mode === 'ordinary' && turn.successful === true ? 2 : 0);
       }
-      this.put('resume', t.id);
+      if (navigate) {
+        this.resume(t.id);
+      }
     });
   }
 
@@ -488,6 +506,10 @@ export class MemoryDatabase implements ProfileStorage {
       this.run('DELETE FROM evidence WHERE mid IN (SELECT mid FROM episodes WHERE thread=?)', [id]);
       this.run('DELETE FROM memory_jobs WHERE thread=?', [id]);
       this.run('DELETE FROM episodes WHERE thread=?', [id]);
+      this.run('DELETE FROM message_queue WHERE space=? AND thread=?', [this.space, id]);
+      this.run('DELETE FROM chat_tasks WHERE space=? AND thread=?', [this.space, id]);
+      this.run('DELETE FROM task_notifications WHERE space=? AND thread=?', [this.space, id]);
+      this.run('DELETE FROM conversation_state WHERE space=? AND thread=?', [this.space, id]);
       this.run('DELETE FROM messages WHERE thread=?', [id]);
       this.run('DELETE FROM conversations WHERE id=?', [id]);
       if (this.value('resume') === id) {

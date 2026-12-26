@@ -29,6 +29,7 @@ export class Turn {
   role: string;
   content: string;
   successful?: boolean;
+  interrupted?: string;
   search?: SearchInfo;
 
   constructor(role: string, content: string) {

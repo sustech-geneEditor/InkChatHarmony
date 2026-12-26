@@ -193,11 +193,16 @@ test('stale versions, malformed batches, sensitive labels, ungrounded evidence a
   assert.equal(book.get(d.id).version,1);assert.equal(book.recent().length,1);
   const hypothetical=await send('假设我喜欢养鱼。');assert.ok(!names(hypothetical).includes('save_memory'));await done();
 });
-for(const event of ['stop','refuse','error','background','disk']) test('staged write is discarded on '+event,async t=>{
+for(const event of ['stop','refuse','error','background-expiry','disk']) test('staged write is discarded on '+event,async t=>{
   const {x,p,book,send,invoke,last,done}=await open(t);
   await send(stock);await invoke('save_memory',{items:[item()]});
   if(event==='stop')p.active.stop();
-  if(event==='background')p.onPageHide();
+  if(event==='background-expiry'){
+    p.onPageHide();
+    assert.equal(p.writing,true);
+    assert.equal(last().destroyed,false);
+    x.bg.current();
+  }
   if(event==='refuse')await deliver(last(),JSON.stringify({output:[{type:'message',content:[{type:'refusal',refusal:'拒绝'}]}]}));
   if(event==='error')await deliver(last(),'{}',500);
   if(event==='disk'){x.sqlFail='INTO memory_terms';await done();x.sqlFail=''}
