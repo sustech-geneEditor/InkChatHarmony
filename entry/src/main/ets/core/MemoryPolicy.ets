@@ -1,3 +1,5 @@
+import type { ClockStamp } from './TimeContext';
+
 // Local decisions depend on the current user message, never the model's prose.
 export class Note {
   id: string = '';
@@ -11,6 +13,7 @@ export class Note {
   locked?: boolean;
   createdAt: number = 0;
   updatedAt: number = 0;
+  sourceTime?: ClockStamp;
 }
 
 export class MemoryScope {

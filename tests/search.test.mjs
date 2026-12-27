@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { runtime, base, fixture, deliver, successful } from './harness.mjs';
+import { runtime, base, fixture, deliver, successful, splitTime } from './harness.mjs';
 
 const one = 'https://example.org/news?id=1';
 const two = 'https://docs.example.org/v1';
@@ -419,7 +419,7 @@ test('contextual follow-up: stateless tool replay, isolated search, one final me
   await deliver(await send('我最近在研究宁德时代'),successful('私人上文，关注经营现金流。'));
   const main=await send('那它今天怎么样？');
   const input=main.payload.input;
-  assert.equal(input.at(-1).content,'那它今天怎么样？');
+  assert.equal(splitTime(input.at(-1).content).question,'那它今天怎么样？');
   assert.match(JSON.stringify(input),/私人上文/);
   assert.equal(main.payload.tools[0].name,'search_web');
   assert.equal(p.searchProgress,'');

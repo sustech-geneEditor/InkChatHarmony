@@ -24,6 +24,7 @@ import { hasFormula } from '../core/Formula';
 import { SearchReply, SourcePanel } from './SearchReply';
 import { Archive, loadArchive, saveArchive } from '../core/Archive';
 import { Settings, Thread, Turn, endpoint, normalizeBase, usesHighReasoning } from '../core/Chat';
+import { ClockStamp, clockNow } from '../core/TimeContext';
 import { AgentRunner } from '../core/agent/AgentRunner';
 import { webPermission } from '../core/agent/ToolPolicy';
 import { MemoryScope, MemoryRef, Note, normalizedNote, Suggestion, classifyNote, explicitNotes, localAction, noteError } from '../core/MemoryPolicy';
@@ -1785,6 +1786,7 @@ struct Index {
   }
 
   private async changeTopic(action: string, selected: Topic, text: string): Promise<string> {
+    const editTime = clockNow();
     const engine = this.engine;
     const db = this.database;
     if (!engine || !db || this.temporary || this.hidden || this.vaultBusy || this.memory.paused()) {
@@ -1857,6 +1859,7 @@ struct Index {
             d.aliases = [];
             d.mid = '';
             d.source = 'manual';
+            d.sourceTime = editTime;
           } else {
             return '未知操作。';
           }
@@ -1877,6 +1880,7 @@ struct Index {
   }
 
   private async writeManual(text: string, id: string): Promise<string> {
+    const editTime = clockNow();
     if (this.vaultBusy || this.hidden || this.temporary ) {
       return '请返回普通聊天后重试。';
     }
@@ -1897,7 +1901,7 @@ struct Index {
         this.vaultBusy = false;
       }
     }
-    const plan = this.memory.plan([new Suggestion(text, classifyNote(text))], 'manual', key, id);
+    const plan = this.memory.plan([new Suggestion(text, classifyNote(text))], 'manual', key, id, editTime);
     key = '';
     if (plan.message) {
       return plan.message;
@@ -1918,7 +1922,7 @@ struct Index {
     return '';
   }
 
-  private handleLocal(message: string, key: string): boolean {
+  private handleLocal(message: string, key: string, sent: ClockStamp = clockNow()): boolean {
     if (skipSave(message) || skipMemory(message)) {
       return false;
     }
@@ -1952,7 +1956,7 @@ struct Index {
     this.draft = cmd.question;
     this.notice = '';
     this.localChange = new ChangeSet();
-    const plan = this.memory.plan(explicitNotes(cmd.value), 'explicit', key);
+    const plan = this.memory.plan(explicitNotes(cmd.value), 'explicit', key, '', sent);
     this.recordChange(plan);
     // Confirmation and storage errors must be resolved before any mixed request is sent.
     return !cmd.question || plan.confirm || (!plan.saved && plan.changes.length > 0);
@@ -2454,7 +2458,7 @@ struct Index {
   }
 
   private async submit(picked: string = '', interrupt: boolean = false, approved?: ReadingPlan, textOnly: boolean = false,
-    approvedHistory: string[] = []): Promise<void> {
+    approvedHistory: string[] = [], sent: ClockStamp = clockNow()): Promise<void> {
     if (this.tasks.imports.blocked(this.current)) {
       this.notice = '请等附件就绪，重试或移除出错的项目。';
       return;
@@ -2474,7 +2478,7 @@ struct Index {
     }
     const cmd = localAction(this.draft.trim());
     if (!withFiles && !skipMemory(this.draft) && !skipSave(this.draft) && (cmd.action === 'list' || cmd.action === 'forget')) {
-      this.handleLocal(this.draft.trim(), this.apiKey);
+      this.handleLocal(this.draft.trim(), this.apiKey, sent);
       return;
     }
     const epoch = this.lifecycle;
@@ -2502,7 +2506,7 @@ struct Index {
           this.getUIContext().showAlertDialog({
             title: '仅发送识别文字？', message: '此模型之前拒绝过含图片的请求。文字识别可能遗漏颜色、图表和公式。也可以返回更换模型。',
             primaryButton: { value: '取消', action: () => {} },
-            secondaryButton: { value: '仅文字', action: () => { if (live()) { this.submit(picked, interrupt, approved, true); } } }
+            secondaryButton: { value: '仅文字', action: () => { if (live()) { this.submit(picked, interrupt, approved, true, approvedHistory, sent); } } }
           });
           return;
         }
@@ -2522,7 +2526,7 @@ struct Index {
               title: '开始全文阅读？', message: readingEstimate(plan),
               primaryButton: { value: '暂不阅读', action: () => {} },
               secondaryButton: { value: '开始阅读', action: () => {
-                if (live()) { this.submit(picked, interrupt, plan, textOnly); }
+                if (live()) { this.submit(picked, interrupt, plan, textOnly, approvedHistory, sent); }
               } }
             });
             return;
@@ -2538,7 +2542,7 @@ struct Index {
               message: '当前连接未启用文件工具。手机会从「' + names + '」准备图片或相关内容发给模型，可能增加费用。只想聊天可以返回点 × 取消关联。',
               primaryButton: { value: '返回', action: () => {} },
               secondaryButton: { value: '仅本轮发送', action: () => {
-                if (live()) { this.submit(picked, interrupt, approved, textOnly, ids); }
+                if (live()) { this.submit(picked, interrupt, approved, textOnly, ids, sent); }
               } }
             });
             return;
@@ -2578,7 +2582,7 @@ struct Index {
         this.vaultBusy = false;
       }
     }
-    if (!related && this.handleLocal(this.draft.trim(), key)) {
+    if (!related && this.handleLocal(this.draft.trim(), key, sent)) {
       return;
     }
     if (!key) {
@@ -2612,6 +2616,8 @@ struct Index {
     const agentMemory = !!this.engine && memoryAllowed && this.config.responses && !this.memoryPaused &&
       this.ordinaryOnce !== message;
     const q = new QueueMessage();
+    q.submittedAt = sent.at;
+    q.zone = sent.zone;
     q.text = message;
     q.files = files;
     q.ignoreFiles = ignored;

@@ -1,6 +1,6 @@
 import test,{after} from 'node:test';
 import assert from 'node:assert/strict';
-import {runtime,deliver,successful,fixture} from './harness.mjs';
+import {runtime,deliver,successful,fixture,splitTime} from './harness.mjs';
 import {setup,file,allCounts,lastText,settle} from './file-fixtures.mjs';
 
 const f=runtime();after(()=>f.cleanup());
@@ -128,7 +128,7 @@ test('separate queue only starts after final aggregation',async t=>{
   const {x,p,send,approve,reply,last}=await book(t,2);
   await send('全文阅读');await approve();await send('下一条');assert.equal(p.queue.length,1);await reply('x1');await reply('x2');
   assert.equal(x.requests.length,3);assert.equal(p.queue.length,1);await reply('final');assert.equal(x.requests.length,4);
-  assert.equal(lastText(last()),'下一条');assert.equal(p.queue.length,0);
+  assert.equal(splitTime(lastText(last())).question,'下一条');assert.equal(p.queue.length,0);
   assert.doesNotMatch(JSON.stringify(last().payload),/教材\.pdf|chapter_marker_|search_file/);
 });
 test('a temporary booklet has no checkpoint, summary, bytes, file references or notifications on disk',async t=>{

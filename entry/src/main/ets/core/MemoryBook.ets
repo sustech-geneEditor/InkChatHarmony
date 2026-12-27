@@ -2,6 +2,7 @@ import { util } from '@kit.ArkTS';
 import { MemoryDatabase } from './MemoryDatabase';
 import { MemoryScope, Note, normalizedNote, classifyNote } from './MemoryPolicy';
 import { recallTerms, safeSlice } from './MemoryLearner';
+import { ClockStamp, validTime } from './TimeContext';
 
 export const KINDS: string[] = ['user', 'feedback', 'project', 'reference'];
 
@@ -20,6 +21,7 @@ export class Topic {
   pinned: boolean = false;
   locked: boolean = false;
   updated: number = 0;
+  sourceTime?: ClockStamp;
   linked: boolean = false;
 }
 
@@ -75,6 +77,13 @@ export class MemoryBook {
   get(id: string): Topic | undefined {
     const value = this.db.first('SELECT body FROM memory_items WHERE space=? AND id=?', [this.db.space, id]);
     return value ? JSON.parse(value) as Topic : undefined;
+  }
+
+  origin(d: Topic): ClockStamp | undefined {
+    if (d.sourceTime) { return d.sourceTime; }
+    if (!d.mid) { return undefined; }
+    const at = Number(this.db.first('SELECT at FROM episodes WHERE space=? AND mid=?', [this.db.space, d.mid]));
+    return validTime(at) ? new ClockStamp(at) : undefined;
   }
 
   recent(limit: number = 30, pins: boolean = true): Topic[] {
@@ -146,6 +155,7 @@ export class MemoryBook {
     d.pinned = note.pinned;
     d.locked = !!note.locked;
     d.updated = note.updatedAt;
+    d.sourceTime = note.sourceTime;
     d.version = note.version;
     d.content = note.text;
     d.description = note.text;
@@ -218,6 +228,7 @@ export class MemoryBook {
         }
         n.version = d.version;
         n.updatedAt = d.updated;
+        n.sourceTime = d.sourceTime;
         n.pinned = d.pinned;
         n.locked = d.locked;
         this.db.saveProfile(scope);

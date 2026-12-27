@@ -1,7 +1,8 @@
 import { expandHistory } from './MemoryBook';
-import { MemoryDatabase, memoryDay } from './MemoryDatabase';
+import { MemoryDatabase } from './MemoryDatabase';
+import { ClockStamp, ClockZone, clockNow, RecallRange, sourceText, withoutCalendarWords } from './TimeContext';
 import { safeSlice, recallTerms, recallSafe } from './MemoryLearner';
-import { Turn, tokenEstimate } from './Chat';
+import { tokenEstimate } from './Chat';
 import { MemoryScope, MemoryRef, Note, SelectedMemory, selectMemory, normalizedNote } from './MemoryPolicy';
 
 export class RecallCard {
@@ -9,6 +10,8 @@ export class RecallCard {
   thread: string = '';
   position: number = 0;
   at: number = 0;
+  zone?: ClockZone;
+  replyTime?: ClockStamp;
   topic: string = '';
   excerpt: string = '';
   digest: string = '';
@@ -25,42 +28,6 @@ export class RecallPlan {
   choices: RecallCard[] = [];
   estimate: number = 0;
   limit: number = 0;
-}
-
-export class RecallRange {
-  start: number = 0;
-  end: number = 0;
-  dated: boolean = false;
-  constructor(message: string, now: number) {
-    const d = new Date(now);
-    d.setHours(0, 0, 0, 0);
-    if (/上个月|上月/.test(message)) {
-      d.setDate(1);
-      this.end = d.getTime();
-      d.setMonth(d.getMonth() - 1);
-    } else if (/上周|上个星期|上星期/.test(message)) {
-      d.setDate(d.getDate() - ((d.getDay() + 6) % 7));
-      this.end = d.getTime();
-      d.setDate(d.getDate() - 7);
-    } else if (/最近一周|过去七天|近七天|最近七天/.test(message)) {
-      this.end = now + 1;
-      d.setDate(d.getDate() - 6);
-    } else {
-      const match = message.match(/(?:(\d{4})年)?(\d{1,2})月(\d{1,2})[日号]/);
-      if (match) {
-        d.setFullYear(Number(match[1] || d.getFullYear()), Number(match[2]) - 1, Number(match[3]));
-      } else if (/昨天|昨日|昨晚|前天|今天.*聊/.test(message)) {
-        d.setDate(d.getDate() - (/前天/.test(message) ? 2 : (/今天/.test(message) ? 0 : 1)));
-      } else {
-        return;
-      }
-      const next = new Date(d.getTime());
-      next.setDate(next.getDate() + 1);
-      this.end = next.getTime();
-    }
-    this.start = d.getTime();
-    this.dated = true;
-  }
 }
 
 function toCard(row: string[]): RecallCard {
@@ -111,7 +78,7 @@ export class ContextBuilder {
       if (!match) {
         return;
       }
-      const line = '偏好 ' + JSON.stringify(match.text) + '\n';
+      const line = '偏好 来源' + sourceText(match.sourceTime, match.text) + ' ' + JSON.stringify(match.text) + '\n';
       const next = (text || RECALL_HINT) + line;
       if (tokenEstimate(next) <= (cards.length ? Math.max(160, Math.floor(plan.limit * 0.35)) : plan.limit)) {
         plan.selected.refs.push(ref);
@@ -120,14 +87,14 @@ export class ContextBuilder {
     });
     const used = new Set<string>();
     cards.forEach((card: RecallCard) => {
-      const stamp = card.at ? memoryDay(card.at) : '时间不详';
+      const stamp = sourceText(new ClockStamp(card.at, card.zone), card.excerpt);
       const summary = stamp + ' · ' + card.topic + ' · 用户 ' + JSON.stringify(card.excerpt);
       if (used.has(card.excerpt) || plan.cards.length >= (detail ? 6 : 3)) {
         return;
       }
       const prefix = text || RECALL_HINT;
       const extra = card.digest && !card.excerpt.includes(card.digest) ? ' · 摘录 ' + JSON.stringify(card.digest) : '';
-      const answer = card.answer ? ' · 当时助手 ' + JSON.stringify(card.answer) : '';
+      const answer = card.answer ? ' · 当时助手 ' + sourceText(card.replyTime, card.answer) + ' ' + JSON.stringify(card.answer) : '';
       let line = summary + extra + answer;
       if (tokenEstimate(prefix + line + '\n') > plan.limit) {
         line = summary;
@@ -181,9 +148,11 @@ export class MemoryRetriever {
   }
 
   browse(view: string, query: string, limit: number = 50): RecallCard[] {
-    const range = new RecallRange(view === 'recent' ? '近七天' : query, Date.now());
+    const now = clockNow();
+    const range = new RecallRange(view === 'recent' ? '近七天' : query, now.at, now.zone);
+    if (range.invalid) { return []; }
     if (query.trim()) {
-      const words = recallTerms(query.trim().replace(/(?:\d{4}年)?\d{1,2}月\d{1,2}[日号]|上个月|上月|上周|昨天|前天|昨晚|近七天|最近一周/g, ' '), 18);
+      const words = recallTerms(withoutCalendarWords(query.trim()), 18);
       const results = words.length ? this.lookup(words, range) : this.recent(range, limit);
       return results.filter((c: RecallCard): boolean => words.length > 0 || range.dated ||
         (c.topic + c.excerpt + c.digest).includes(query.trim()));
@@ -197,9 +166,10 @@ export class MemoryRetriever {
   }
 
   history(query: string, current: string, limit: number, safe: (value: string) => boolean,
-    semantic: Map<string, number>): RecallCard[] {
-    const range = new RecallRange(query, Date.now());
-    const cue = query.replace(/(?:\d{4}年)?\d{1,2}月\d{1,2}[日号]|最近一周|过去七天|近七天|上个月|上月|上周|昨天|前天|昨晚|今天|上回|上次|之前|以前|我们|最近|那次|继续|聊了什么|聊了啥|讨论了什么|那个方案|还记得|说过什么|原话|提过|哪些|聊天记录/g, ' ').trim();
+    semantic: Map<string, number>, submitted: ClockStamp = clockNow()): RecallCard[] {
+    const range = new RecallRange(query, submitted.at, submitted.zone);
+    if (range.invalid) { return []; }
+    const cue = withoutCalendarWords(query).replace(/上回|上次|之前|以前|我们|最近|那次|继续|聊了什么|聊了啥|讨论了什么|那个方案|还记得|说过什么|原话|提过|哪些|聊天记录/g, ' ').trim();
     const words = expandHistory(cue);
     const pool = new Map<string, RecallCard>();
     const general = !words.length && (range.dated || /最近|继续|上次|上回|之前|聊天记录/.test(query));
@@ -234,8 +204,10 @@ export class MemoryRetriever {
       if (pair.length !== 2 || !pair[1].successful || !safe(pair[0].content)) {
         continue;
       }
+      c.zone = pair[0].zone;
       c.excerpt = quoteNear(pair[0].content, focus, 230);
       if (!pair[1].search && !pair[1].cost && !pair[1].recalled?.length && !pair[1].noteIds?.length && safe(pair[1].content)) {
+        c.replyTime = new ClockStamp(pair[1].at ?? 0, pair[1].zone);
         c.answer = quoteNear(pair[1].content, focus, 250);
       }
       picked.push(c);
@@ -244,14 +216,15 @@ export class MemoryRetriever {
   }
 
   retrieve(scope: MemoryScope, question: string, current: string, key: string,
-    now: number, picked: string = '', semantic: Map<string, number> = new Map<string, number>()): RecallPlan {
-    const range = new RecallRange(question, now);
+    now: number, picked: string = '', semantic: Map<string, number> = new Map<string, number>(), zone?: ClockZone): RecallPlan {
+    const range = new RecallRange(question, now, zone);
+    if (range.invalid) { return new RecallPlan(); }
     const past = /上次|之前|先前|以前|原来|当时|记得|回忆|说过|提过|讨论过|聊过|上回|还记得|那次|刚才|前几天/.test(question);
     const continuing = !!picked || /继续|接着|上次那个|接上|做到哪|进展|上回那个|下一步呢/.test(question);
     const detail = range.dated || /原文|原话|原句|具体.*(内容|报错|编号|错误|原因|细节)|记得我|说过什么|聊了什么|回忆|当时/.test(question);
     const personal = past || /我的|我喜欢|我的习惯|我的偏好|我是谁|称呼我|我叫什么/.test(question);
     const broad = range.dated && /聊了什么|聊了啥|聊过什么|聊啥|做了什么|说了什么|干了什么|讨论了什么|总结一下昨天|回顾一下昨天/.test(question);
-    const cue = question.replace(/((?:\d{4}年)?\d{1,2}月\d{1,2}[日号]|昨天|前天|今天|上周|上个月|上月|昨晚|昨天的|我们|那个|之前|上次|上回|继续|接着|当时|记得|说过|讲过|你还|现在|一下|那个|帮我|聊了什么|到哪里|的方案|这个问题|那个项目|哪里了)/g, ' ');
+    const cue = withoutCalendarWords(question).replace(/我们|那个|之前|上次|上回|继续|接着|当时|记得|说过|讲过|你还|现在|一下|帮我|聊了什么|到哪里|的方案|这个问题|那个项目|哪里了/g, ' ');
     const words = recallTerms(cue, 20);
     // A cross-chat reference can have no literal terms in common with its antecedent.
     // Use the existing topic chooser when recent conversations are ambiguous.
@@ -290,7 +263,7 @@ export class MemoryRetriever {
       }
     });
     pool.forEach((c: RecallCard) => {
-      if (c.thread === current || (picked && c.thread !== picked) ||
+      if (c.thread === current || (picked && c.thread !== picked) || (range.dated && (c.at < range.start || c.at >= range.end)) ||
         !recallSafe(c.topic + ' ' + c.excerpt + ' ' + c.digest, key, blocks)) {
         return;
       }
@@ -345,11 +318,13 @@ export class MemoryRetriever {
       if (pair.length !== 2 || !recallSafe(pair[0].content, key, blocks)) {
         continue;
       }
+      c.zone = pair[0].zone;
       if (past || detail || continuing || !c.digest) {
         c.excerpt = quoteNear(pair[0].content, focus, detail ? 450 : 180);
       }
       if ((detail || continuing || past) && !pair[1].search && !pair[1].cost && !pair[1].recalled?.length && !pair[1].noteIds?.length &&
         recallSafe(pair[1].content, key, blocks)) {
+        c.replyTime = new ClockStamp(pair[1].at ?? 0, pair[1].zone);
         c.answer = quoteNear(pair[1].content, focus, detail ? 650 : 230);
       }
       cards.push(c);

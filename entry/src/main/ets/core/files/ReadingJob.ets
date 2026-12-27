@@ -48,12 +48,12 @@ interface ReadingEffort {
   effort: string;
 }
 
-export function readingBody(config: Settings, job: ReadingJob, packet: FilePacket): string {
+export function readingBody(config: Settings, job: ReadingJob, packet: FilePacket, timeHeader: string = ''): string {
   const guidance = FILE_GUIDE + '只依据提供的资料，保留原始 [F数字] 引用编号。' +
     (job.last() ? '这是全部阅读批次完成后的最终回答。按用户需求综合，区分原文、识别错误和推断。' :
       '这是分批阅读中的中间步骤。按问题提取本批要点、重要证据和局限，保留页码、行号及 [F数字] 证据编号。控制在 800 字以内，不输出思考过程。');
   const payload: ReadingPayload = { model: config.model, stream: config.stream };
-  const input = pictureMessage(packet, job.item.text, config.responses);
+  const input = pictureMessage(packet, timeHeader + job.item.text, config.responses);
   if (config.responses) {
     payload.instructions = guidance;
     payload.input = [input];

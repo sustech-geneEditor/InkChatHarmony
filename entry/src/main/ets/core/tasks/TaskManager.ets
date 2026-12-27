@@ -15,6 +15,7 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import { AgentRunner } from '../agent/AgentRunner';
 import { webPermission } from '../agent/ToolPolicy';
 import { Settings, Turn, endpoint } from '../Chat';
+import { ClockStamp, clockNow, validTime } from '../TimeContext';
 import { CredentialStore, connectionError } from '../CredentialStore';
 import { MemoryStore, ChangeSet } from '../MemoryStore';
 import { MemoryEngine } from '../MemoryEngine';
@@ -341,6 +342,11 @@ export class TaskManager {
   }
 
   async enqueue(item: QueueMessage, interrupt: boolean, initialKey: string, fromBlank: boolean = false): Promise<void> {
+    if (item.submittedAt === undefined) {
+      const sent = clockNow();
+      item.submittedAt = sent.at;
+      item.zone = sent.zone;
+    }
     if (this.disposed || this.frozen || !this.eligible(item) || !canStoreText(item.text, initialKey) ||
       (!item.text.trim() && !item.files?.length) || (item.files?.length && !this.files)) {
       throw new Error('Cannot submit message');
@@ -664,7 +670,10 @@ export class TaskManager {
       task.turns = !temporary && this.db ? this.db.readTurns(c.id) : c.volatileTurns.slice();
       task.question = task.turns.length;
       const question = new Turn('user', item.text);
-      question.at = Date.now();
+      // A queue restored from 3.3 may have no submission timestamp.
+      question.at = validTime(item.submittedAt) ? item.submittedAt : 0;
+      question.zone = item.zone;
+      const submitted = new ClockStamp(question.at ?? 0, question.zone);
       if (item.files?.length) {
         this.files?.validate(c.id, item.files);
         question.files = cloneRefs(item.files);
@@ -717,10 +726,10 @@ export class TaskManager {
         return;
       }
       if (item.memory && this.engine) {
-        task.recall = await this.engine.prepare(item.text, c.id, initial, item.picked, item.agent, item.history);
+        task.recall = await this.engine.prepare(item.text, c.id, initial, item.picked, item.agent, item.history, submitted);
         task.request.selected = task.recall.selected;
       } else if (item.memory) {
-        task.request = this.memory.prepare(item.config.base, item.text, initial, item.suggest && !item.web);
+        task.request = this.memory.prepare(item.config.base, item.text, initial, item.suggest && !item.web, submitted);
       }
       if (!this.live(task)) {
         return;
@@ -728,7 +737,7 @@ export class TaskManager {
       if (item.agent && this.db) {
         const blocks = this.db.exclusions();
         task.tools = new MemorySession(this.db, task.scope, c.id, item.text, task.recall,
-          (value: string): boolean => !task.runner?.protects(value) && recallSafe(value, '', blocks));
+          (value: string): boolean => !task.runner?.protects(value) && recallSafe(value, '', blocks), submitted);
       }
       if (task.files) {
         initial = '';
@@ -799,7 +808,7 @@ export class TaskManager {
           this.holdReading(task, '本批资料可能包含凭据，已停止发送。', false);
           return;
         }
-        const body = readingBody(task.item.config, job, packet);
+        const body = readingBody(task.item.config, job, packet, task.timeContext().prefix());
         if (!fileBodyFits(body)) {
           this.holdReading(task, '本批请求过大，请拆分文件或改为按页阅读。', false);
           return;
@@ -957,7 +966,20 @@ export class TaskManager {
       this.events.emit('progress', item.thread);
     };
     this.stage(task, 'think');
-    runner.start(item.config, key, task.input(), task.request.selected.context, !!task.request.evidence, item.web, task.tools, task.files);
+    const timing = task.timeContext((): number => {
+      const db = this.db;
+      if (!db || task.revoked || task.files || task.job || item.thread === TEMPORARY_ID || db.space !== item.space ||
+        !item.memory || !task.scope.history || !this.memory.enabled() || !this.memory.snapshot().history) {
+        return 0;
+      }
+      try {
+        return db.latestOtherUser(item.thread);
+      } catch {
+        // An unavailable optional history index must not block this reply.
+        return 0;
+      }
+    });
+    runner.start(item.config, key, task.input(), task.request.selected.context, !!task.request.evidence, item.web, task.tools, task.files, timing);
   }
 
   private answer(task: ChatTask, result: string, success: boolean): Turn {
@@ -965,7 +987,9 @@ export class TaskManager {
     const runner = task.runner;
     const recall = task.recall;
     answer.successful = success;
-    answer.at = Date.now();
+    const completed = clockNow();
+    answer.at = completed.at;
+    answer.zone = completed.zone;
     answer.mode = runner?.usedWeb() ? 'search' : (task.item.automatic && !task.revoked ? 'ordinary' : 'private');
     if (!success) {
       answer.interrupted = task.stopping || 'failed';
@@ -1319,6 +1343,7 @@ export class TaskManager {
   }
 
   async edit(id: string, message: string, text: string): Promise<boolean> {
+    const sent = clockNow();
     const c = this.state(id);
     const q = c.queue.items.find((v: QueueMessage): boolean => v.id === message);
     if (!q || q.reading || (!text.trim() && !q.files?.length) || !this.background.foreground || !this.background.available()) {
@@ -1337,6 +1362,8 @@ export class TaskManager {
       }
       const updated = JSON.parse(JSON.stringify(q)) as QueueMessage;
       updated.text = text.trim();
+      updated.submittedAt = sent.at;
+      updated.zone = sent.zone;
       updated.approvedHistory = undefined;
       updated.web = q.web && webPermission(text) !== 'blocked' &&
         (id !== TEMPORARY_ID || webPermission(text) === 'explicit');

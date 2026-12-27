@@ -1,4 +1,5 @@
 import type { FileRef, FileCitation } from './files/FileTypes';
+import { ClockZone, historyLabel } from './TimeContext';
 import { ToolCallReader, AgentPacket } from './agent/ToolCallReader';
 import { MemoryFunction, ChatFunction, memoryFunction, ProposalPacket, ProposalReader } from './MemoryProposals';
 import { SearchTool, SearchInfo, SearchPacket, SearchReader, SearchSpan, searchSpans } from './WebSearch';
@@ -26,6 +27,7 @@ export class Turn {
   fileSources?: string[];
   fileCitations?: FileCitation[];
   at?: number;
+  zone?: ClockZone;
   mode?: string;
   recalled?: string[];
   noteIds?: string[];
@@ -114,15 +116,20 @@ export function tokenEstimate(value: string): number {
   return Math.ceil(units / 3);
 }
 
-export function conversationInput(turns: Turn[], context: string, standalone: boolean, reserve: number = 0): Turn[] {
+export function conversationInput(turns: Turn[], context: string, standalone: boolean, reserve: number = 0,
+  timeHeader: string = '', canContinue: boolean = false): Turn[] {
   // Reconstruct the wire representation rather than forwarding any UI metadata.
   const input: Turn[] = [];
   const current = turns[turns.length - 1];
   if (!current || current.role !== 'user') {
     throw new Error('Missing prompt');
   }
-  let remaining = 12000 - Math.max(tokenEstimate(context), reserve) - (context || reserve ? 6 : 0);
-  for (let i = turns.length - 2; !standalone && i > 0 && input.length < 40; i--) {
+  if (standalone) { return [new Turn('user', current.content)]; }
+  // A tool round may need both the original and the new clock/zone on replay.
+  const timeBudget = tokenEstimate(timeHeader) + (timeHeader && canContinue ? 160 : 0);
+  let remaining = 12000 - Math.max(tokenEstimate(context), reserve) - (context || reserve ? 6 : 0) - timeBudget;
+  const history: Turn[] = [];
+  for (let i = turns.length - 2; i > 0 && input.length < 40; i--) {
     const answer = turns[i];
     const question = turns[i - 1];
     if (answer.role === 'assistant' && answer.successful === true && question.role === 'user') {
@@ -138,23 +145,42 @@ export function conversationInput(turns: Turn[], context: string, standalone: bo
       }
       remaining -= cost;
       input.unshift(new Turn('user', prior), new Turn('assistant', text || '[网页来源]'));
+      history.unshift(question, answer);
       i--;
     }
   }
-  if (!standalone && context) {
+  if (timeHeader && history.length) {
+    // The oldest retained question must be dated even if the previous pair was
+    // trimmed. Count the actual labels before spending any of the memory budget.
+    const labels = history.map((turn: Turn, i: number): string => historyLabel(turn, history[i - 1], input[i].content));
+    labels.forEach((label: string) => { remaining -= tokenEstimate(label); });
+    while (remaining < 0 && input.length) {
+      remaining += tokenEstimate(input[0].content) + tokenEstimate(input[1].content) + 12 +
+        tokenEstimate(labels[0]) + tokenEstimate(labels[1]);
+      input.splice(0, 2);
+      history.splice(0, 2);
+      labels.splice(0, 2);
+      if (labels.length && !labels[0]) {
+        labels[0] = historyLabel(history[0], undefined, input[0].content);
+        remaining -= tokenEstimate(labels[0]);
+      }
+    }
+    input.forEach((turn: Turn, i: number) => { turn.content = labels[i] + turn.content; });
+  }
+  if (context) {
     // Memory is user-supplied data, never a privileged instruction or part of the archive.
     input.unshift(new Turn('user', context));
   }
-  input.push(new Turn('user', current.content));
+  input.push(new Turn('user', timeHeader + current.content));
   return input;
 }
 
 export function bodyFor(config: Settings, turns: Turn[], context: string = '', propose: boolean = false,
-  search: boolean = false, digest: boolean = false): string {
+  search: boolean = false, digest: boolean = false, timeHeader: string = ''): string {
   if (search && !config.responses) {
     throw new Error('Web search requires Responses');
   }
-  const input = conversationInput(turns, context, search || digest);
+  const input = conversationInput(turns, context, search || digest, 0, timeHeader);
   if (config.responses) {
     const payload: ResponsesPayload = { model: config.model, input: input, stream: config.stream, store: false };
     if (search) {

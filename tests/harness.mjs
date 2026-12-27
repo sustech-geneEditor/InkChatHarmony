@@ -15,6 +15,50 @@ const read = (name) => readFileSync(join(root, name + '.ets'), 'utf8');
 export const base = 'https://example.test/v1';
 export const other = 'https://different.test/v1';
 export const fixture = 'unit-fixture-not-a-credential';
+// Only strip a complete app-generated header. Search executors and saved text
+// are deliberately asserted directly, with no normalization.
+export function splitTime(content) {
+  const match = content.match(/^(<time_context>\n当前 [^\n]+\n[\s\S]*?<\/time_context>\n)([\s\S]*)$/);
+  if (!match) throw new Error('Missing time context on main prompt');
+  return { header: match[1], question: match[2] };
+}
+
+// Each runtime owns its clock. A simulated change of zone never alters TZ or
+// another test worker's timers. Intl supplies the platform's historical offsets.
+function deviceClock(state) {
+  const clock = state.clock = { at: undefined, zone: '', failZone: false };
+  const localZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const formats = new Map();
+  function offset(id, at) {
+    if (!formats.has(id)) formats.set(id, new Intl.DateTimeFormat('en', {
+      timeZone: id, hour: '2-digit', timeZoneName: 'longOffset'
+    }));
+    const zone = formats.get(id).formatToParts(at).find(p => p.type === 'timeZoneName').value;
+    if (zone === 'GMT') return 0;
+    const [, sign, hours, minutes] = zone.match(/^GMT([+-])(\d+):(\d+)$/);
+    return (sign === '-' ? -1 : 1) * (60 * Number(hours) + Number(minutes));
+  }
+  class DeviceDate extends Date {
+    static now() { return clock.at ?? Date.now(); }
+    constructor(...args) { super(...(args.length ? args : [DeviceDate.now()])); }
+    getTimezoneOffset() { return clock.zone ? -offset(clock.zone, this.getTime()) : super.getTimezoneOffset(); }
+    local() { return new Date(this.getTime() - this.getTimezoneOffset() * 60000); }
+    getFullYear() { return this.local().getUTCFullYear(); }
+    getMonth() { return this.local().getUTCMonth(); }
+    getDate() { return this.local().getUTCDate(); }
+    getDay() { return this.local().getUTCDay(); }
+    getHours() { return this.local().getUTCHours(); }
+    getMinutes() { return this.local().getUTCMinutes(); }
+  }
+  return {
+    Date: DeviceDate,
+    systemDateTime: { getTimezoneSync() {
+      if (clock.failZone) throw new Error('Timezone service unavailable');
+      return clock.zone || localZone;
+    } },
+    i18n: { getTimeZone: id => ({ getOffset: at => offset(id, at) * 60000 }) }
+  };
+}
 const core = name => read('core/' + name).replace(/^import [^;]+;\s*/gm, '');
 const convert = source => stripTypeScriptTypes(source.replace(/^@Concurrent$/gm, '').replace(/^export /gm, ''), { mode:'strip' });
 export function runtime(ui = false, v2 = false) {
@@ -136,6 +180,7 @@ export function runtime(ui = false, v2 = false) {
   state.cancelled = [];
   state.permission = true;
   const kit = {
+    ...deviceClock(state),
     ...mediaKit(state,fs),
     zlib:{ReturnStatus:{OK:0,STREAM_END:1},CompressFlushMode:{FINISH:4},
       async createChecksum(){return {crc32:async (n,b)=>crc32(new Uint8Array(b),n)}},
@@ -210,7 +255,7 @@ export function runtime(ui = false, v2 = false) {
     Edge: {Bottom:0}, AlertDialog: {show(cfg) { state.dialogs.push(cfg); } },
     promptAction: { showToast() {} }
   };
-  const names = ['MemoryProposals','WebSearch','Chat','CredentialStore','Snapshot','Archive','Transport','MemoryPolicy','MemoryStore',
+  const names = ['MemoryProposals','WebSearch','TimeContext','Chat','CredentialStore','Snapshot','Archive','Transport','MemoryPolicy','MemoryStore',
     'files/FileSchema','files/FileTypes','files/FileText','files/AttachmentStore','files/AttachmentManager','files/MediaCodec','files/FilePicker','files/Workers','files/OfficePackage','files/OfficeTable','files/OfficeReader','files/TableQuery','files/DocumentReader','files/FileTools','files/FileWire','files/FileEvidence','files/FileSession','files/ReadingPlan','files/ReadingJob','files/Viewer',
     'tasks/TaskSchema','MemoryDatabase','MemoryLearner','MemoryBook','tools/MemorySession','LocalVectors','MemoryRetriever','MemorySummarizer','MemoryEngine','Formula',
     'agent/AgentTypes','agent/ToolRegistry','agent/ToolCallReader','agent/ToolPolicy','agent/SearchEvidence',
@@ -229,6 +274,7 @@ export function runtime(ui = false, v2 = false) {
   const filePreview = ui ? 'class FilePreview {' + read('pages/AttachmentViews').split('export struct FilePreview {')[1].split('  @Builder')[0]
     .replace(/@(State|Prop) /g,'') + '\n}' : '';
   const api = 'Settings,Thread,Turn,Transport,bodyFor,ReplyReader,normalizeBase,Archive,saveArchive,loadArchive,' +
+    'clockNow,ClockZone,ClockStamp,TimeContext,validTime,stampDay,calendarHints,sourceText,RecallRange,historyLabel,conversationInput,' +
     'MemoryStore,Note,MemoryScope,ChangeSet,Suggestion,automaticNotes,explicitNotes,localAction,selectMemory,' +
     'noteError,characterCount,normalizedNote,MemoryRef,matchesNote,SearchInfo,SearchReader,publicHost,searchSpans,' +
     'restoreSearch,searchLabel,CredentialStore,validConnectionId,endpoint,MemoryDatabase,MemoryLearner,MemoryBook,Topic,MemorySession,skipMemory,skipSave,' +

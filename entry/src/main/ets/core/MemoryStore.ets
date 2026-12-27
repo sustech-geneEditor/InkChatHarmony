@@ -2,6 +2,7 @@ import { readSnapshot, writeSnapshot } from './Snapshot';
 import { normalizeBase } from './Chat';
 import { Note, MemoryScope, Suggestion, noteError, normalizedNote, classifyNote, MemoryRef,
   SelectedMemory, selectMemory, automaticNotes, canPropose, checkedQuotes } from './MemoryPolicy';
+import { ClockStamp, clockNow } from './TimeContext';
 
 export interface ProfileStorage {
   hasData(): boolean;
@@ -34,6 +35,7 @@ export class ChangeSet {
 }
 
 export class MemoryRequest {
+  sourceTime?: ClockStamp;
   evidence: string = '';
   base: string = '';
   generation: number = -1;
@@ -55,6 +57,7 @@ function copyNote(item: Note): Note {
   snapshot.inferred = item.inferred;
   snapshot.createdAt = item.createdAt;
   snapshot.updatedAt = item.updatedAt;
+  snapshot.sourceTime = item.sourceTime;
   return snapshot;
 }
 
@@ -256,7 +259,7 @@ export class MemoryStore {
     return result;
   }
 
-  plan(items: Suggestion[], source: string, key: string = '', editId: string = ''): ChangeSet {
+  plan(items: Suggestion[], source: string, key: string = '', editId: string = '', sourceTime: ClockStamp = clockNow()): ChangeSet {
     const result = new ChangeSet();
     result.base = this.activeBase;
     result.generation = this.generation;
@@ -315,6 +318,7 @@ export class MemoryStore {
       after.topic = topic;
       after.text = text;
       after.updatedAt = time;
+      after.sourceTime = sourceTime;
       after.source = source;
       after.linked = !!this.storage && source === 'auto';
       after.inferred = false;
@@ -401,8 +405,9 @@ export class MemoryStore {
     return this.commit(next);
   }
 
-  prepare(base: string, message: string, key: string = '', assist: boolean = false): MemoryRequest {
+  prepare(base: string, message: string, key: string = '', assist: boolean = false, submitted: ClockStamp = clockNow()): MemoryRequest {
     const request = new MemoryRequest();
+    request.sourceTime = submitted;
     if (!this.enabled() || this.activeBase !== base) {
       return request;
     }
@@ -427,13 +432,13 @@ export class MemoryStore {
     }
     request.finished = true;
     if (request.candidates.length > 0) {
-      return this.plan(request.candidates, 'auto', key);
+      return this.plan(request.candidates, 'auto', key, '', request.sourceTime);
     }
     const extra = checkedQuotes(request.evidence, quotes, key);
     if (!extra.length) {
       return new ChangeSet();
     }
-    const suggested = this.plan(extra, 'auto', key);
+    const suggested = this.plan(extra, 'auto', key, '', request.sourceTime);
     suggested.confirm = true;
     return suggested;
   }

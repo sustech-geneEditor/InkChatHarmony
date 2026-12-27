@@ -4,6 +4,7 @@ import { relationalStore } from '@kit.ArkData';
 import { common } from '@kit.AbilityKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { Settings, Turn, Thread } from './Chat';
+import { validTime } from './TimeContext';
 import { Archive, loadArchive } from './Archive';
 import { readMemory, ProfileStorage } from './MemoryStore';
 import { MemoryScope, Note, normalizedNote } from './MemoryPolicy';
@@ -41,7 +42,9 @@ const SCHEMA: string[] = [
   'CREATE TABLE IF NOT EXISTS memory_terms(space TEXT,term TEXT,id TEXT,PRIMARY KEY(space,term,id)) WITHOUT ROWID',
   'CREATE INDEX IF NOT EXISTS memory_vocab ON memory_terms(space,id)',
   'CREATE TABLE IF NOT EXISTS memory_tombstones(space TEXT,mid TEXT,PRIMARY KEY(space,mid))',
-  'CREATE TABLE IF NOT EXISTS exclusions(space TEXT,term TEXT,PRIMARY KEY(space,term))'
+  'CREATE TABLE IF NOT EXISTS exclusions(space TEXT,term TEXT,PRIMARY KEY(space,term))',
+  'CREATE TABLE IF NOT EXISTS last_activity(space TEXT,thread TEXT,mid TEXT,at INTEGER,PRIMARY KEY(space,thread))',
+  'CREATE INDEX IF NOT EXISTS latest_activity ON last_activity(space,at DESC)'
 ];
 
 export function memoryDay(time: number = Date.now()): string {
@@ -52,6 +55,7 @@ export function memoryDay(time: number = Date.now()): string {
 function diskTurn(raw: Turn, old: boolean): Turn {
   const t = new Turn(raw.role, raw.content);
   t.at = old ? 0 : raw.at;
+  if (!old && raw.zone) { t.zone = raw.zone; }
   if (!old && raw.fileContext) {
     t.fileContext = true;
     if (raw.role === 'assistant' && Array.isArray(raw.fileSources)) {
@@ -364,7 +368,26 @@ export class MemoryDatabase implements ProfileStorage {
 
   hasData(): boolean {
     return !!this.first('SELECT 1 FROM memory_documents WHERE space=? LIMIT 1', [this.space]) ||
-      !!this.first('SELECT 1 FROM episodes WHERE space=? LIMIT 1', [this.space]);
+      !!this.first('SELECT 1 FROM episodes WHERE space=? LIMIT 1', [this.space]) ||
+      !!this.first('SELECT 1 FROM last_activity WHERE space=? LIMIT 1', [this.space]);
+  }
+
+  // Include greetings that do not qualify as memory evidence. The same privacy
+  // gate as learning applies, and an older queued message cannot rewind the clock.
+  recordActivity(thread: string, mid: string, at: number): void {
+    if (validTime(at)) {
+      this.run('INSERT OR REPLACE INTO last_activity(space,thread,mid,at) SELECT ?,?,?,? WHERE NOT EXISTS ' +
+        '(SELECT 1 FROM last_activity WHERE space=? AND thread=? AND at>?)',
+        [this.space, thread, mid, at, this.space, thread, at]);
+    }
+  }
+
+  latestOtherUser(thread: string): number {
+    // Existing eligible episodes suffice on upgrade. Never scan raw conversations.
+    const args = [this.space, thread];
+    const recent = Number(this.first('SELECT at FROM last_activity WHERE space=? AND thread<>? ORDER BY at DESC LIMIT 1', args));
+    const prior = Number(this.first('SELECT at FROM episodes WHERE space=? AND thread<>? ORDER BY at DESC LIMIT 1', args));
+    return Math.max(recent, prior);
   }
 
   spacesFor(base: string): string[] {
@@ -516,6 +539,7 @@ export class MemoryDatabase implements ProfileStorage {
         [row[0], row[1], row[1]]);
     }
     this.run('INSERT OR IGNORE INTO memory_tombstones VALUES(?,?)', [this.space, mid]);
+    this.run('DELETE FROM last_activity WHERE space=? AND mid=?', [this.space, mid]);
     this.run('DELETE FROM search_index WHERE mid=?', [mid]);
     this.run('DELETE FROM memory_jobs WHERE mid=?', [mid]);
     this.run('DELETE FROM evidence WHERE space=? AND mid=?', [this.space, mid]);
@@ -554,6 +578,7 @@ export class MemoryDatabase implements ProfileStorage {
       this.run('DELETE FROM evidence WHERE mid IN (SELECT mid FROM episodes WHERE thread=?)', [id]);
       this.run('DELETE FROM memory_jobs WHERE thread=?', [id]);
       this.run('DELETE FROM episodes WHERE thread=?', [id]);
+      this.run('DELETE FROM last_activity WHERE space=? AND thread=?', [this.space, id]);
       FORGET_FILES.forEach((sql: string) => this.run(sql, [this.space, id]));
       this.run('DELETE FROM message_queue WHERE space=? AND thread=?', [this.space, id]);
       this.run('DELETE FROM chat_tasks WHERE space=? AND thread=?', [this.space, id]);
@@ -570,7 +595,8 @@ export class MemoryDatabase implements ProfileStorage {
 
   hide(mid: string, base: string): void {
     this.write(() => {
-      if (!this.first('SELECT mid FROM episodes WHERE mid=? AND space=?', [mid, this.space])) {
+      if (!this.first('SELECT mid FROM episodes WHERE mid=? AND space=?', [mid, this.space]) &&
+        !this.first('SELECT mid FROM last_activity WHERE mid=? AND space=?', [mid, this.space])) {
         return;
       }
       this.eraseEvidence(mid);
@@ -599,6 +625,7 @@ export class MemoryDatabase implements ProfileStorage {
         this.run('DELETE FROM search_index WHERE space=?', [this.space]);
         this.run('DELETE FROM evidence WHERE space=?', [this.space]);
         this.run('DELETE FROM episodes WHERE space=?', [this.space]);
+        this.run('DELETE FROM last_activity WHERE space=?', [this.space]);
         this.run('DELETE FROM memory_jobs WHERE space=?', [this.space]);
         this.run('DELETE FROM exclusions WHERE space=?', [this.space]);
         new MemoryBook(this).clear();

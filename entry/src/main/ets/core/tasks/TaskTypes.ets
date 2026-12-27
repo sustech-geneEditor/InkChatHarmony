@@ -4,6 +4,7 @@ import type { FileSession } from '../files/FileSession';
 import { FileCitation, FileCard, FileRef, FILE_AUTO_PROMPT } from '../files/FileTypes';
 import { util } from '@kit.ArkTS';
 import { Settings, Turn, tokenEstimate } from '../Chat';
+import { ClockZone, ClockStamp, TimeContext, historyLabel, validTime } from '../TimeContext';
 import type { AgentRunner } from '../agent/AgentRunner';
 import { RecallPlan } from '../MemoryRetriever';
 import { MemoryRef, MemoryScope } from '../MemoryPolicy';
@@ -54,6 +55,8 @@ export function canStoreText(text: string, key: string): boolean {
 
 export class QueueMessage {
   id: string = util.generateRandomUUID(true);
+  submittedAt?: number;
+  zone?: ClockZone;
   text: string = '';
   files: FileRef[] = [];
   ignoreFiles: boolean = false;
@@ -120,6 +123,7 @@ export class SearchConsent {
 }
 
 export class ChatTask {
+  private timing?: TimeContext;
   consent?: SearchConsent;
   searchGrant: string = '';
   item: QueueMessage;
@@ -152,6 +156,28 @@ export class ChatTask {
     this.item = item;
   }
 
+  timeContext(elsewhere?: () => number): TimeContext {
+    if (this.timing) { return this.timing; }
+    const sent = this.item.submittedAt ?? 0;
+    let user = 0;
+    let reply: number | undefined = undefined;
+    // A cut-in can be answered before older queued messages. The last stored
+    // reply is the latest completion, but user times need submission order.
+    let unknown = false;
+    for (let i = this.question - 1; i >= 0; i--) {
+      const turn = this.turns[i];
+      if (reply === undefined && turn.role === 'assistant' && turn.successful) { reply = turn.at ?? 0; }
+      if (!unknown && turn.role === 'user') {
+        const at = turn.at ?? 0;
+        if (!validTime(at)) { unknown = true; }
+        else if (at <= sent) { user = Math.max(user, at); }
+      }
+      if (unknown && reply !== undefined) { break; }
+    }
+    this.timing = new TimeContext(new ClockStamp(sent, this.item.zone), this.item.text, user, reply, elsewhere);
+    return this.timing;
+  }
+
   input(): Turn[] {
     const at = this.item.cutAt;
     const permitted = new Set<string>(this.files?.cards.map((c: FileCard): string => c.meta.id) ?? []);
@@ -171,15 +197,23 @@ export class ChatTask {
     }
     const current = this.turns[this.turns.length - 1];
     if (at < 0 || this.turns[at]?.role !== 'user' || (this.item.ignoreFiles && this.turns[at].fileContext)) {
-      return prior.concat([!this.item.text && this.item.files?.length ? new Turn('user', FILE_AUTO_PROMPT) : current]);
+      if (this.item.text || !this.item.files?.length) { return prior.concat([current]); }
+      const generated = new Turn('user', FILE_AUTO_PROMPT);
+      generated.at = current.at;
+      generated.zone = current.zone;
+      return prior.concat([generated]);
     }
     const previous = this.turns[at + 1];
     const visible = previous?.role === 'assistant' && previous.interrupted === 'cut' ?
       interruptionText(previous.content) : '';
-    const prompt = '我在上一轮中途插话。以下引用是未完成的对话，仅供理解本次更正。\n原问题：' +
+    const prompt = '我在上一轮中途插话。以下引用是未完成的对话，仅供理解本次更正。\n' +
+      historyLabel(this.turns[at]) + '原问题：' +
       JSON.stringify(this.turns[at].content || FILE_AUTO_PROMPT) + '\n已显示的部分回答（未完成）：' + JSON.stringify(visible) +
       '\n本次插话：' + (this.item.text || FILE_AUTO_PROMPT);
-    return prior.concat([new Turn('user', prompt)]);
+    const cut = new Turn('user', prompt);
+    cut.at = current.at;
+    cut.zone = current.zone;
+    return prior.concat([cut]);
   }
 }
 

@@ -145,7 +145,7 @@ export class Transport {
   }
 
   start(config: Settings, key: string, turns: Turn[], context: string = '', propose: boolean = false,
-    search: boolean = false, digest: boolean = false): void {
+    search: boolean = false, digest: boolean = false, timeHeader: string = ''): void {
     if (search && !config.responses) {
       this.finish('请先切换到支持网页搜索的 Responses 接口。');
       return;
@@ -155,7 +155,7 @@ export class Transport {
     } else if (propose) {
       this.reader.proposals = new ProposalReader();
     }
-    this.send(config, key, bodyFor(config, turns, context, propose, search, digest));
+    this.send(config, key, bodyFor(config, turns, context, propose, search, digest, timeHeader));
   }
 
   startPayload(config: Settings, key: string, payload: string): void {

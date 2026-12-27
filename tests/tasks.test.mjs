@@ -1,12 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { runtime, base, fixture, other, deliver, successful, flush } from './harness.mjs';
+import { runtime, base, fixture, other, deliver, successful, flush, splitTime } from './harness.mjs';
 
 const tool = (name, args, id='call') => JSON.stringify({status:'completed',output:[
   {type:'function_call',name,call_id:id,arguments:JSON.stringify(args)}
 ]});
 const sse = text => 'data: '+JSON.stringify({type:'response.output_text.delta',delta:text})+'\n\n';
-const question = req => (req.payload.input ?? req.payload.messages).at(-1).content;
+const question = req => splitTime((req.payload.input ?? req.payload.messages).at(-1).content).question;
 const sleep = n => new Promise(resolve=>setTimeout(resolve,n));
 const stream = async (evt,text) => {
   evt.dataReceive(new TextEncoder().encode(sse(text)).buffer);
@@ -98,7 +98,11 @@ scenario('switching threads restores partial stream and never shows another answ
 scenario('queue uses latest completed turns at dispatch without appending pending prompts',async({p,x,send,reply,last,db})=>{
   const a=await send('one');await send('two');await send('three');assert.equal(x.requests.length,1);
   assert.equal(db.readTurns(p.current).length,1);assert.equal(p.queue.length,2);
-  await reply(a,'answer1');assert.deepEqual(last().payload.input.map(t=>t.content),['one','answer1','two']);
+  await reply(a,'answer1');
+  const [first,answer]=db.readTurns(p.current);
+  const {header}=splitTime(last().payload.input.at(-1).content);
+  assert.deepEqual(last().payload.input.map(t=>t.content),
+    [x.historyLabel(first)+'one',x.historyLabel(answer,first)+'answer1',header+'two']);
   await reply(last(),'answer2');assert.equal(question(last()),'three');assert.equal(last().payload.input.length,5);
   await reply(last(),'answer3');assert.equal(db.first('SELECT COUNT(*) FROM message_queue'),'0');
   assert.equal(db.first("SELECT COUNT(*) FROM chat_tasks WHERE state='done'"),'3');
@@ -121,7 +125,7 @@ scenario('ordinary stop preserves visible text, pauses queue and ignores late co
   assert.equal(p.turns[1].successful,false);assert.equal(p.queue.length,1);assert(p.pausedQueue);
   await reply(a,'late');assert.equal(x.requests.length,1);
   assert(await manager.continueQueue(p.current));assert.equal(question(last()),'B');
-  assert.deepEqual(last().payload.input,[{role:'user',content:'B'}]);
+  assert.deepEqual(last().payload.input,[{role:'user',content:splitTime(last().payload.input[0].content).header+'B'}]);
 });
 for(const code of [401,429,500])scenario('HTTP '+code+' pauses only the affected queue',async({x,send,next,p,manager,reply,last})=>{
   const a=await send('A');await send('B');const id=p.current;const c=await next('C');

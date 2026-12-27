@@ -1,4 +1,5 @@
 import { MemoryDatabase } from './MemoryDatabase';
+import { ClockStamp } from './TimeContext';
 import { MemoryStore, ChangeSet, Change } from './MemoryStore';
 import { automaticNotes, normalizedNote, noteError, Suggestion, Note, MemoryScope } from './MemoryPolicy';
 import { Turn } from './Chat';
@@ -109,6 +110,7 @@ function habit(message: string): Suggestion | undefined {
 }
 
 export class Learned {
+  sourceTime?: ClockStamp;
   suggestions: Suggestion[] = [];
   inferred: boolean = false;
   mid: string = '';
@@ -128,15 +130,19 @@ export class MemoryLearner {
   }
 
   index(thread: string, pos: number, user: Turn, answer: Turn, key: string, legacy: boolean,
-    blocked: string[], historyOnly: boolean): Learned {
+    blocked: string[], historyOnly: boolean, rememberActivity: boolean = false): Learned {
     const result = new Learned();
     const mid = thread + '/' + pos;
     this.db.run('UPDATE messages SET pending=0 WHERE mid=?', [thread + '/' + (pos + 1)]);
     if (!answer.successful || this.db.first('SELECT 1 FROM memory_tombstones WHERE space=? AND mid=?', [this.db.space, mid]) ||
-      user.role !== 'user' || answer.role !== 'assistant' ||
+      user.role !== 'user' || answer.role !== 'assistant' || user.fileContext || answer.fileContext || user.files?.length ||
       (user.mode && user.mode !== 'ordinary' && user.mode !== 'legacy') ||
       !recallSafe(user.content, key, blocked)) {
       return result;
+    }
+    result.sourceTime = new ClockStamp(user.at ?? 0, user.zone);
+    if (rememberActivity && user.mode === 'ordinary') {
+      this.db.recordActivity(thread, mid, user.at ?? 0);
     }
     const question = user.content.trim();
     // Recap requests are queries, not new evidence about the user.
@@ -214,7 +220,7 @@ export class MemoryLearner {
     if (!batch.length) {
       return empty;
     }
-    const plan = store.plan(batch, 'auto', key);
+    const plan = store.plan(batch, 'auto', key, '', result.sourceTime);
     plan.changes.forEach((change: Change) => { change.after.inferred = result.inferred; });
     return plan;
   }

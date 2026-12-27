@@ -30,10 +30,12 @@ export function publicQuery(raw: string, key: string): ToolArguments | undefined
     const secret = key.replace(/[\s().（）-]/g, '');
     const personal = /(?:我(?:是|叫|有|的|家|持有|买入|买了)|持仓成本|入手价|买入价|开户|流水号|账户|账号|个人资料|买了|成本价|银行卡|存款|仓位|密码|验证码|令牌|住址|用户偏好|身份证|聊天记录|历史对话|用户记忆)|[0-9０-９]+股(?!价|票|市|息|东|本|份|权)/i;
     const amounts = /(?:持仓|持股|持有|买入|余额|工资|年薪|月薪|收入|资产).{0,8}[0-9０-９]/;
+    // Public dates are valid search terms. Never forward copied chat metadata.
+    const timing = /time_context|本聊天两次用户发言|其他聊天最近可见用户发言|发送时距上次回复|上一回复在本条排队|(?:当前|本条发送)\s*\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+周[一二三四五六日]/i;
     const transcript = /[\x00-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff。！？；]|https?:|%[0-9a-f]{2}|[<>@{}]|(?:用户|助手|system|assistant|user|developer|tool)\s*[:：]/i;
     if (!q || parsed.query.length > 200 || !recallSafe(q, key, []) || sensitiveSearch(compact) ||
       (secret && compact.includes(secret)) || PRIVATE_DETAILS.test(q) || PRIVATE_DETAILS.test(compact) ||
-      personal.test(compact) || amounts.test(compact) || transcript.test(q) ||
+      personal.test(compact) || amounts.test(compact) || transcript.test(q) || timing.test(q) ||
       /(?:my |personal )(?:address|portfolio|salary|account|balance|phone|holdings)/i.test(q)) {
       return undefined;
     }

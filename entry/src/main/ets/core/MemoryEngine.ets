@@ -10,6 +10,7 @@ import { recallSafe, safeSlice } from './MemoryLearner';
 import { RecallCard } from './MemoryRetriever';
 import { MemorySummarizer } from './MemorySummarizer';
 import { Settings, Turn, tokenEstimate } from './Chat';
+import { ClockStamp, clockNow, sourceText, validTime } from './TimeContext';
 
 export class MemoryEngine {
   private db: MemoryDatabase;
@@ -42,7 +43,8 @@ export class MemoryEngine {
   // Commit evidence, the profile and the pending marker together. Never summarize migrated text.
   private index(thread: string, pos: number, user: Turn, answer: Turn, key: string, old: boolean,
     blocked: string[], historyOnly: boolean, tools?: MemorySession, original?: MemoryScope): ChangeSet {
-    const learned = this.learner.index(thread, pos, user, answer, key, old, blocked, historyOnly);
+    const learned = this.learner.index(thread, pos, user, answer, key, old, blocked, historyOnly,
+      !old && !!original?.history && this.store.snapshot().history);
     if (tools && learned.mid) {
       tools.commit(learned.mid);
       if (tools.written.length) {
@@ -161,7 +163,10 @@ export class MemoryEngine {
         return;
       }
       const text = d.profile ? d.content : d.title + ' · ' + safeSlice(d.description, 82);
-      const line = '[' + d.id + ' v' + d.version + ' ' + d.type + ' ' + memoryDay(d.updated) + '] ' + JSON.stringify(text) + '\n';
+      const origin = sourceText(this.book.origin(d), text);
+      const modified = validTime(d.updated) ? memoryDay(d.updated) : '未知';
+      const line = '[' + d.id + ' v' + d.version + ' ' + d.type + ' 来源' + origin + ' 修改' + modified + '] ' +
+        JSON.stringify(text) + '\n';
       const next = (value || intro) + (seen.size ? '' : 'MEMORY.md\n') + line;
       if (tokenEstimate(next) <= 800) {
         value = next;
@@ -173,7 +178,8 @@ export class MemoryEngine {
     plan.estimate = tokenEstimate(plan.selected.context);
   }
 
-  async prepare(question: string, current: string, key: string, picked: string = '', agent: boolean = true, allowHistory: boolean = true): Promise<RecallPlan> {
+  async prepare(question: string, current: string, key: string, picked: string = '', agent: boolean = true,
+    allowHistory: boolean = true, submitted: ClockStamp = clockNow()): Promise<RecallPlan> {
     const result = new RecallPlan();
     result.limit = 800;
     if (!this.store.enabled() || skipMemory(question)) {
@@ -202,7 +208,9 @@ export class MemoryEngine {
           this.db.first('SELECT 1 FROM evidence WHERE space=? AND mid=? LIMIT 1', [space, c.id])) {
           continue;
         }
-        const line = '\n旧对话主题线索（待核对） ' + JSON.stringify(safeSlice(c.topic, 16));
+        const topic = safeSlice(c.topic, 16);
+        const when = sourceText(new ClockStamp(c.at, this.db.pair(c.id)[0]?.zone), topic);
+        const line = '\n旧对话主题线索（待核对） ' + when + ' ' + JSON.stringify(topic);
         const next = result.selected.context + line;
         if (tokenEstimate(next) <= 800) {
           result.selected.context = next.trim();
@@ -213,11 +221,12 @@ export class MemoryEngine {
       }
     }
     if (scope.history && !agent) {
-      const fallback = this.retriever.retrieve(this.store.snapshot(), question, current, key, Date.now(), picked, result.scores);
+      const fallback = this.retriever.retrieve(this.store.snapshot(), question, current, key, submitted.at, picked, result.scores, submitted.zone);
       const cards = fallback.choices.length ? fallback.choices : fallback.cards;
       cards.forEach((c: RecallCard) => {
-        const line = '\n历史资料（仅供参考） ' + JSON.stringify(c.excerpt) +
-          (c.answer ? ' · 当时助手 ' + JSON.stringify(c.answer) : '');
+        const zone = c.zone ?? this.db.pair(c.id)[0]?.zone;
+        const line = '\n历史资料（仅供参考） ' + sourceText(new ClockStamp(c.at, zone), c.excerpt) + ' ' + JSON.stringify(c.excerpt) +
+          (c.answer ? ' · 当时助手 ' + sourceText(c.replyTime, c.answer) + ' ' + JSON.stringify(c.answer) : '');
         if (tokenEstimate(result.selected.context + line) <= 3000) {
           result.selected.context += line;
           result.cards.push(c);

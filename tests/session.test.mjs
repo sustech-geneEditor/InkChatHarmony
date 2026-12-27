@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { runtime, base, other, fixture, deliver, successful } from './harness.mjs';
+import { runtime, base, other, fixture, deliver, successful, splitTime } from './harness.mjs';
 
 function login(page, {url = base, allow = false, key = fixture} = {}) {
   page.settings();
@@ -221,7 +221,7 @@ scenario('mixed remember request saves locally and only sends remaining question
   const req=send('记住我喜欢简洁的回答，顺便讲讲递归。');
   assert.equal(t.requests.length,1);
   assert.equal(p.scope.notes.length,1);
-  assert.equal(req.payload.input.at(-1).content,'讲讲递归');
+  assert.equal(splitTime(req.payload.input.at(-1).content).question,'讲讲递归');
   await deliver(req,successful());
   assert.equal(p.history.length,1);
   assert(!t.readFile(t.archive).includes('记住我喜欢'));

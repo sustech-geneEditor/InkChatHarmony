@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { writeFileSync } from 'node:fs';
-import { runtime, base, other, fixture, deliver, successful } from './harness.mjs';
+import { runtime, base, other, fixture, deliver, successful, splitTime } from './harness.mjs';
 
 const second = 'fictional-second-credential';
 const settle = () => new Promise(resolve => setImmediate(resolve));
@@ -288,7 +288,9 @@ scenario('same-site account rotation cannot resume another account after reboot,
   assert(!fresh.turns.length && fresh.history.length === 1);
   fresh.draft = '你好';
   await fresh.submit();
-  assert.deepEqual(t.requests.at(-1).payload.input,[{role:'user',content:'你好'}]);
+  const {header}=splitTime(t.requests.at(-1).payload.input[0].content);
+  assert.doesNotMatch(header,/其他聊天|上次回复|两次用户发言/);
+  assert.deepEqual(t.requests.at(-1).payload.input,[{role:'user',content:header+'你好'}]);
   await deliver(t.requests.at(-1),successful());
   t.asset.fail = 'update';
   await fresh.toggleMemory(true,true);
