@@ -178,26 +178,37 @@ export class PetRenderer {
       if (look.mail) out.withMail(atlas.frame(flip ? 'webMailMirror' : 'webMail', 0));
       return out;
     }
+    const side = look.pose === 'side';
+    const showLetter = look.mail && (a === 'mail' || a === 'idle');
+    const action = showLetter ? 'mail' : a === 'mail' ? 'idle' : a;
+    const tailored = !!look.pose && atlas.has('right_' + action);
+    const thinking = a === 'think' || a === 'pace';
+    const prefix = side ? (look.mirror && tailored ? 'right_' : 'wall_') : 'prop_';
     if (look.pose) {
-      const sidePose = ['night','sleep','bubbles'].includes(a) ? 'wallSleep' :
+      // Stow the inner feet while the two free arms work. Keep the walking
+      // stride independent of the page, file or other object in her hands.
+      const sidePose = tailored && !thinking ? (look.walking ? 'wallCarry' : 'wallHold') :
+        ['night','sleep','bubbles'].includes(a) ? 'wallSleep' :
         ['pet','brush','boop'].includes(a) ? 'wallPress' :
         ['heart','hug','shy','double'].includes(a) ? 'wallHeart' : look.walking ? 'wallWalk' : 'wallIdle';
-      const body = look.pose === 'side' ? sidePose : look.pose;
+      const body = side ? sidePose : look.pose;
       out.over(atlas.frame(body, look.stride), look.mirror);
-      let prop = a;
+      let prop = action;
       if (['reunion','morning','hello','dance','wave','wake'].includes(a)) prop = 'celebrate';
       if (['shy','pet','brush','double','hug','wink','boop'].includes(a)) prop = 'heart';
       if (['angry','annoyed','warn'].includes(a)) prop = 'splat';
-      if (a === 'flip') prop = 'error';
-      const overlay = (look.pose === 'side' ? 'wall_' : 'prop_') + prop;
-      if (atlas.has(overlay)) out.over(atlas.frame(overlay, look.frame));
+      if (atlas.has(prefix + prop)) out.over(atlas.frame(prefix + prop, look.frame));
     } else {
       out.over(atlas.frame(a === 'mail' && !look.mail ? 'idle' : a, look.frame), look.mirror && a !== 'mail');
     }
-    if (look.busy && a !== 'busy') out.over(atlas.frame('prop_sweat', look.frame));
+    if (look.busy && a !== 'busy') {
+      const bead = tailored ? prefix + 'bead' : 'prop_sweat';
+      out.over(atlas.frame(bead, look.frame));
+    }
     if (look.mail) {
-      const letter = look.pose === 'side' && (a === 'mail' || a === 'idle') ?
-        (look.mirror ? 'mailRight' : 'mailLeft') : a === 'mail' || a === 'idle' ? 'letterBig' : 'letterSmall';
+      let letter = showLetter ? 'letterBig' : 'letterSmall';
+      if (tailored && showLetter) letter = prefix + 'envelope';
+      else if (tailored && side) letter = look.mirror !== thinking ? 'webMailMirror' : 'webMail';
       out.withMail(atlas.frame(letter, look.frame));
     }
     return out;

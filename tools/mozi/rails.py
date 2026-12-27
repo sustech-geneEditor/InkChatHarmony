@@ -100,7 +100,8 @@ def top(action, n):
 def wall(action, n):
     # Work in the cuttlefish's own coordinates. The soles of the arms sit on row 55.
     # After the quarter turn both eyes, cheeks, fins and the crest face into the chat.
-    moving = action == 'wallWalk'
+    moving = action in ('wallWalk', 'wallCarry')
+    working = action in ('wallHold', 'wallCarry')
     sleeping = action == 'wallSleep'
     happy = action == 'wallHeart'
     press = action == 'wallPress'
@@ -108,8 +109,11 @@ def wall(action, n):
     kind = 'sleep' if sleeping else 'front'
     eyes = 'love' if happy else 'sleep' if sleeping or (press and 2<=n<=7) else 'front'
     f=blank()
-    # The short inner arms alternately plant and lift. Never stretch across the face.
-    for i,foot in enumerate((13,19,25,31,37,43)):
+    # Fold the short arms behind the mantle when the lower pair is in use.
+    # The skirt connects to the working arms at x=7..10 after the turn.
+    if working:
+        leg(f,p,[(15,cy+9,3),(20,cy+14,5),(29,cy+14,5),(35,cy+12,3)],False)
+    for i,foot in enumerate(() if working else (13,19,25,31,37,43)):
         phase=(n+6*(i%2))%12
         reach=(0,1,2,3,3,2,1,1,0,-1,-1,-1)[phase] if moving else 0
         rise=(0,1,3,4,3,1,0,0,0,0,0,0)[phase] if moving else 0
@@ -125,8 +129,12 @@ def wall(action, n):
         phase=(n+6*i)%12
         reach=(-2,0,2,4,5,5,4,3,2,1,0,-1)[phase] if moving else breeze(n+6*i)
         rise=(0,1,3,5,4,1,0,0,0,0,0,0)[phase] if moving else 0
-        x=28+s*(17 if sleeping else 18)+reach
-        leg(f,p,[(28+s*13,cy+9,3),(28+s*17,cy+13,3),(x,51-rise,3),(x+s*2,53-rise,2)])
+        if working:
+            x=17+s*8+reach
+            leg(f,p,[(21+s*7,cy+12,3),(19+s*8,cy+14,3),(x,51-rise,3),(x+s*2,53-rise,2)])
+        else:
+            x=28+s*(17 if sleeping else 18)+reach
+            leg(f,p,[(28+s*13,cy+9,3),(28+s*17,cy+13,3),(x,51-rise,3),(x+s*2,53-rise,2)])
         box(ImageDraw.Draw(f),x-1,51-rise,3,1,p[5])
     f=f.transpose(Image.Transpose.ROTATE_270)
     d=ImageDraw.Draw(f)

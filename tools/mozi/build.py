@@ -8,6 +8,8 @@ from PIL import Image, ImageColor
 from art import p
 from poses import motion, WALL, PROPS, CARDS
 from scenes import SCENES
+from held import ACTIONS, work, sweat
+from rails import wall
 from attachments import file_motion
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -35,8 +37,19 @@ def clips():
             yield prefix+a, [file_motion(a,n,pose) for n in range(12)]
     for a,count in zip(scenes,lengths,strict=True):
         yield a, [SCENES[a](n) for n in range(count)]
-    for a in WALL+CARDS+('letterSmall','letterBig')+tuple(prefix+k for prefix in ('prop_', 'wall_') for k in PROPS):
+    for a in WALL+CARDS+('letterSmall','letterBig'):
         yield a, [motion(a,n) for n in range(12)]
+    for a in ('wallHold', 'wallCarry'):
+        yield a, [wall(a,n) for n in range(12)]
+    for prefix, edge in (('prop_', 'top'), ('wall_', 'left'), ('right_', 'right')):
+        for a in ACTIONS:
+            yield prefix+a, [work(a,n,edge) for n in range(12)]
+        yield prefix+'envelope', [work('mail',n,edge,True) for n in range(12)]
+        yield prefix+'bead', [sweat(n,edge) for n in range(12)]
+        if edge != 'right':
+            for a in PROPS:
+                if a not in ACTIONS:
+                    yield prefix+a, [motion(prefix+a,n) for n in range(12)]
 
 
 def compile_atlas():

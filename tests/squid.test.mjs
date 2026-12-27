@@ -356,6 +356,71 @@ for(const edge of ['left','right']){
     }
   });
 }
+const railJobs=['observe','think','pace','watch','history','read','busy','wait',
+  'queued','switch','brake','saved','mail','flip','error'];
+test('work arms start in the wall-side fringe and keep both eyes clear at any stride',()=>{
+  for(const mirror of [false,true]){
+    const prefix=mirror?'right_':'wall_';
+    const face=new Set();
+    for(const body of ['wallHold','wallCarry']){
+      assert(atlas.has(body));
+      for(let stride=0;stride<12;stride++){
+        const frame=atlas.frame(body,stride);
+        assert(frame.some((v,i)=>v && i%56===0),body+' lost wall contact');
+        frame.forEach((v,i)=>{
+          if(['#211a40','#ff9fbd'].includes(atlas.colors[v]))face.add(mirror?i+55-2*(i%56):i);
+        });
+      }
+    }
+    for(const action of railJobs)for(let n=0;n<12;n++){
+      assert(atlas.has(prefix+action));
+      const layer=atlas.frame(prefix+action,n);
+      if(action!=='think' && action!=='pace'){
+        const root=layer.some((v,i)=>v && v<=6 && (mirror?55-i%56:i%56)<12 && Math.floor(i/56)===31);
+        assert(root,action+' missing grip at the wall');
+        const crest=layer.some((v,i)=>v && v<=6 && (mirror?55-i%56:i%56)>14 && Math.floor(i/56)<35);
+        assert(!crest,action+' extra arm over the crown');
+      }
+      const l=previewLook('squid',action,n);
+      l.pose='side';l.mirror=mirror;l.walking=true;l.stride=(n+5)%12;l.mail=true;l.busy=true;
+      const image=renderer.render(l);
+      for(const i of face){
+        assert(!layer[i] && !image.letter[i],action+' overlaps the face');
+      }
+    }
+  }
+});
+test('one upright dial and distinct failure signs on all three rails',()=>{
+  for(let n=0;n<12;n++){
+    const dial=[];
+    for(const [prefix,x] of [['wall_',35],['right_',20],['prop_',28]]){
+      const pixels=atlas.frame(prefix+'watch',n);
+      const top=Math.floor(pixels.findIndex(v=>atlas.colors[v]==='#78ded0')/56);
+      assert(top>0);
+      const face=[];
+      for(let y=top+3;y<=top+15;y++){
+        face.push(...pixels.slice(y*56+x-5,y*56+x+6));
+      }
+      dial.push(face);
+      assert.notDeepEqual(atlas.frame(prefix+'flip',n),atlas.frame(prefix+'error',n));
+    }
+    assert.deepEqual(dial[0],dial[1]);assert.deepEqual(dial[0],dial[2]);
+  }
+});
+test('a held envelope excludes the arms from its hit mask, including idle unread replies',()=>{
+  for(const [prefix,pose] of [['wall_','side'],['right_','side'],['prop_','topHang']]){
+    for(let n=0;n<12;n++){
+      const l=previewLook('squid','mail',n);
+      l.pose=pose;l.mirror=prefix==='right_';
+      const im=renderer.render(l),hands=atlas.frame(prefix+'mail',n);
+      assert.deepEqual(im.letter,atlas.frame(prefix+'envelope',n));
+      assert(im.letter.some(Boolean));
+      assert(!im.letter.some((v,i)=>v && hands[i]));
+      l.action='idle';assert.deepEqual(renderer.render(l).cells,im.cells);
+      l.mail=false;assert(!renderer.render(l).letter);
+    }
+  }
+});
 test('UI side selection and actual climb use the same rotated pose',()=>{
   const p=pet({dock:'left',vertical:.78});p.tick(3400);
   const look=liveLook(p,3400);
