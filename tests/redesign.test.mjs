@@ -54,7 +54,10 @@ test('ask-current-page keeps a separate user anchor when a tool consults another
   await call('read_pdf_pages',{id:'A1',start:4,end:4});await reply('附录补充 [F2]');
   assert.equal(p.turns.at(-1).fileAnchor.focus,57);
   p.onDraft('下一页呢'); assert.match(p.fileHint,/book.pdf.+58/);
-  const b=await send('下一页呢');assert.match(lastText(b)[0].text,/page 58 from/);
+  const b=await send('下一页呢');assert.match(lastText(b)[0].text,/"focus":58/);
+  assert.doesNotMatch(JSON.stringify(b.payload),/page 58 from/);
+  const read=await call('read_pdf_pages',{id:'A1',start:58,end:58});
+  assert.match(read.payload.input.at(-1).output,/page 58 from/);
   await reply();const thread=p.current;const fresh=await boot();fresh.selectThread(fresh.history.find(h=>h.id===thread));
   assert.equal(fresh.turns.at(-1).fileAnchor.focus,58);
   fresh.onDraft('下一页呢');assert.match(fresh.fileHint,/59/);assert.equal(f.meta.pages,60);
@@ -63,6 +66,85 @@ test('removing a follow-up hint omits old file data and previous answers on the 
   const {p,add,send,reply}=await setup(t);await add('book.pdf');await send('看第1页');await reply('HIDDEN_DETAIL [F1]');
   p.onDraft('这里是什么公式');assert.match(p.fileHint,/book.pdf/);p.unlinkDraft();assert.equal(p.fileHint,'');
   const req=await send('这里是什么公式');assert.doesNotMatch(JSON.stringify(req.payload),/book.pdf|HIDDEN_DETAIL|read_pdf_pages/);
+});
+for(const responses of [true,false])test('history image is index-only until an explicit view, both protocols '+responses,async t=>{
+  const {p,m,add,send,reply,last}=await setup(t,{responses});
+  p.fileSettings();p.changeFeature(2,'accepted');p.saveFeatures();
+  const img=await add('historic.png');const initial=await send('看看');
+  assert.match(JSON.stringify(initial.payload),/data:image/);await reply('这是前一次回答 [F1]');
+  const picture=m.reader.picture.bind(m.reader);let reads=0;
+  m.reader.picture=async(...args)=>{reads++;return picture(...args)};
+  const follow=await send('我之前发的图片现在还在上下文里吗？');
+  assert.match(lastText(follow)[0].text,/"current":false/);
+  assert.doesNotMatch(JSON.stringify(follow.payload),/data:image|input_image/);assert.equal(reads,0);
+  assert.equal(p.tasks.state(p.current).active.files.hasImages,false);
+  const args={id:'A1',region:'full'};
+  await deliver(follow,responses?responseCall('view_image',args):JSON.stringify({choices:[{
+    message:{tool_calls:[{id:'go',type:'function',function:{name:'view_image',arguments:JSON.stringify(args)}}]},finish_reason:'tool_calls'}]}));
+  await settle();assert.equal(reads,1);assert.match(JSON.stringify(last().payload),/data:image/);
+  await reply('核对 [F1]');assert.equal(p.turns.at(-1).fileCitations[0].id,img.meta.id);
+});
+test('removing history link blocks an image, reattaching it later is deliberate',async t=>{
+  const {p,x,add,send,reply}=await setup(t);const f=await add('prev.png');await send('图');await reply('OLD_NOTE [F1]');
+  p.onDraft('刚才的图片');assert.match(p.fileHint,/按需读取/);p.unlinkDraft();
+  const req=await send('刚才的图片');assert.doesNotMatch(JSON.stringify(req.payload),/prev.png|data:image|view_image|OLD_NOTE/);
+  await reply('好的');p.reuseFile(new x.FileRef(f.meta.id));
+  const again=await send('再看看');assert.match(JSON.stringify(again.payload),/data:image/);
+});
+test('OCR-only history reads only text, only after read_file',async t=>{
+  const {p,x,add,send,reply,call}=await setup(t);await add('ocr.jpg');const ref=p.fileCards[0].ref;
+  ref.ocr=true;p.setDraftFiles([ref]);await send();await reply('已看');
+  const n=x.media.ocr.length;const follow=await send('这张图片的文字呢');
+  assert.equal(x.media.ocr.length,n);assert.doesNotMatch(JSON.stringify(follow.payload),/本机识别的文字|data:image/);
+  const read=await call('read_file',{id:'A1',start:1,end:1});
+  assert.match(read.payload.input.at(-1).output,/本机识别的文字/);assert.doesNotMatch(JSON.stringify(read.payload),/data:image/);
+});
+test('without tools a history photo needs fresh one-turn confirmation and cannot send after draft edits',async t=>{
+  const {p,x,add,send,reply,approve}=await setup(t);p.fileSettings();p.changeFeature(2,'rejected');p.saveFeatures();
+  await add('old.png');await send('查看');await reply('已看');await send('这张图呢');
+  assert.equal(x.requests.length,1);assert.match(x.dialogs.at(-1).message,/old.png/);
+  p.onDraft('新问题');await approve();assert.equal(x.requests.length,1);
+  await send('这张图呢');const again=await approve();assert.equal(x.requests.length,2);
+  assert.match(JSON.stringify(again.payload),/data:image/);await reply('已核实');
+  await send('看看这张图');assert.equal(x.requests.length,2);
+});
+test('a PDF slide deck remains reachable by PPT alias, bare page and next page without another upload',async t=>{
+  const {p,x,add,send,reply,call}=await setup(t,{memory:true});
+  x.media.pages=Array.from({length:26},(_,i)=>'Synthetic slide topic number '+(i+1));
+  const original=await add('export.pdf');await send('看看第1页');await reply('DECK_AVAILABLE [F1]');
+  x.media.pageCalls=[];
+  for(const [q,n] of [['现在你还可以看到整个ppt吗',1],['看一下12页讲的啥',12],['下一页呢',13]]){
+    p.onDraft(q);assert.match(p.fileHint,/export.pdf/);assert(p.fileHint.includes('第 '+n+' 页'));
+    const r=await send(q);assert.match(JSON.stringify(r.payload),/DECK_AVAILABLE/);
+    assert.doesNotMatch(JSON.stringify(r.payload),/Synthetic slide|application\/pdf|data:image/);
+    const names=r.payload.tools.map(t=>t.name);assert(names.includes('read_pdf_pages'));assert(!names.includes('search_history'));
+    assert(lastText(r)[0].text.includes('"focus":'+n));
+    if(n===1){assert.deepEqual(x.media.pageCalls,[]);await reply('可按页读取');continue}
+    const page=await call('read_pdf_pages',{id:'A1',start:n,end:n});
+    assert(page.payload.input.at(-1).output.includes('Synthetic slide topic number '+n));
+    await reply('查看该页 [F1]');const citation=p.turns.at(-1).fileCitations[0];
+    assert.equal(citation.id,original.meta.id);assert.equal(citation.page,n);
+  }
+  assert.deepEqual(x.media.pageCalls,[12,13]);
+});
+test('PDF exported slides still link after a missed follow-up or a restarted app',async t=>{
+  const {p,x,add,send,reply,boot}=await setup(t);
+  x.media.pages=Array(26).fill('Hidden slide text');await add('prior.pdf');await send('读课件');await reply('REPORT [F1]');
+  await send('给我说个笑话');await reply('好的');
+  const fresh=await boot();fresh.selectThread(fresh.history.find(h=>h.id===p.current));fresh.onDraft('看一下12页讲的啥');
+  assert.match(fresh.fileHint,/prior.pdf.+12/);
+  await fresh.submit();await settle();const wire=x.requests.at(-1).payload;
+  assert.match(JSON.stringify(wire),/REPORT/);assert.doesNotMatch(JSON.stringify(wire),/Hidden slide text/);
+});
+test('bare page numbers distinguish slide positions from counts, cell labels and relative navigation',async t=>{
+  const {p,x,add,send,reply}=await setup(t);x.media.pages=Array(26).fill('PAGE_CONTENT');
+  await add('test.pdf');await send('第5页');await reply('好了');
+  for(const [q,n] of [['看一下12页讲的啥',12],['看十二页',12],['12 页呢？',12],['翻到 12 页',12],['下一页',6],['上一页',4]]){
+    p.onDraft(q);assert(p.fileHint.includes('第 '+n+' 页'),q+' '+p.fileHint);
+  }
+  for(const q of ['共26页','前12页','A12页','2026年12月','写12页报告','换个话题，忽略之前的附件']){
+    p.onDraft(q);assert.equal(p.fileHint,'',q);
+  }
 });
 test('ambiguous page reference asks which document, an explicit comparison does not',async t=>{
   const {p,x,add,send,reply}=await setup(t);await add('a.pdf');await add('b.pdf');
@@ -113,7 +195,7 @@ test('stopped search and locked device cannot accept stale confirmations',async 
   await settle();assert.equal(x.requests.length,1);assert(!m.running());
 });
 for (const responses of [true,false]) test('short PDF disclosure and actual protocol-specific bytes, Responses '+responses,async t=>{
-  const {p,x,m,add,send,reply,db}=await setup(t,{responses});
+  const {p,x,m,add,send,reply,db,approve}=await setup(t,{responses});
   x.media.pages=['short book text content','more readable text'];
   await add('short.pdf','%PDF-1.7 EXAMPLE');assert(!p.fileCards[0].nativePdf);
   p.fileSettings();p.changeFeature(1,'accepted');p.saveFeatures();assert(p.fileCards[0].nativePdf);
@@ -123,7 +205,9 @@ for (const responses of [true,false]) test('short PDF disclosure and actual prot
   assert.equal(Buffer.from(part.file_data.split(',')[1],'base64').toString(),'%PDF-1.7 EXAMPLE');
   assert.doesNotMatch(JSON.stringify(p.turns),/base64/);
   await reply('理解了 [F1]');assert.doesNotMatch(JSON.stringify(db.readTurns(p.current)),/base64/);
-  const next=await send('翻翻这本书');assert.doesNotMatch(JSON.stringify(next.payload),/application\/pdf/);
+  let next=await send('翻翻这本书');
+  if(!responses){assert.equal(x.requests.length,1);next=await approve();assert.match(lastText(next)[0].text,/short book text/)}
+  assert.equal(x.requests.length,2);assert.doesNotMatch(JSON.stringify(next.payload),/application\/pdf/);
 });
 for(const mode of ['password','long','pagesOnly','explicit','unknown','large','ocr']) {
   test('PDF stays local by default or without whole-document permission '+mode,async t=>{
@@ -285,7 +369,9 @@ test('a selected subset and its continuation never reintroduce unrelated documen
   await add('first.txt','ALPHA_PRIVATE');await add('second.txt','BETA_CURRENT');
   await send('对比');await reply('MIXED_PRIVATE [F1] [F2]');
   const other=await send('只说 second.txt');assert.doesNotMatch(JSON.stringify(other.payload),/ALPHA_PRIVATE|first\.txt|MIXED_PRIVATE/);
-  assert.match(JSON.stringify(other.payload),/BETA_CURRENT/);await reply('BETA_ANSWER [F1]');
+  assert.doesNotMatch(JSON.stringify(other.payload),/BETA_CURRENT/);
+  const data=await call('read_file',{id:'A1',start:1,end:1});
+  assert.match(data.payload.input.at(-1).output,/BETA_CURRENT/);await reply('BETA_ANSWER [F1]');
   p.onDraft('再详细一点');assert.match(p.fileHint,/second\.txt/);assert(!p.fileHint.includes('等'));
   const next=await send('再详细一点');assert.match(JSON.stringify(next.payload),/BETA_ANSWER/);
   const list=await call('list_files',{},'scope');
@@ -354,9 +440,13 @@ for(const [q,expected] of [['只看第 3 到 4 页',[3,4]],['仅查第二页、�
     x.media.bookmarks=[['PRIVATE_FIRST_BOOKMARK',1]];await add('exam.pdf');
     await send('第1页有什么');await reply('PRIVATE_PAGE_ONE [F1]');x.media.pageCalls=[];
     const req=await send(q);
+    assert.deepEqual(x.media.pageCalls,[]);
+    assert.doesNotMatch(JSON.stringify(req.payload),/PRIVATE_|Book material/);
+    for(const n of expected){
+      const read=await call('read_pdf_pages',{id:'A1',start:n,end:n},'page'+n);
+      assert(read.payload.input.at(-1).output.includes('number '+n+' only'));
+    }
     assert.deepEqual(x.media.pageCalls,expected);
-    assert.doesNotMatch(JSON.stringify(req.payload),/PRIVATE_|number 1 only/);
-    for(const n of expected)assert(lastText(req)[0].text.includes('number '+n+' only'));
     for(const [name,params] of [['view_pdf_page',{page:1}],['read_pdf_pages',{start:1,end:3}]]){
       const blocked=await call(name,{id:'A1',...params},name);
       assert.match(blocked.payload.input.at(-1).output,/blocked/);

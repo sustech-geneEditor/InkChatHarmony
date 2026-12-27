@@ -32,9 +32,13 @@ for(const compressed of [false,true])test('docx heading, entities, table, paragr
   assert(req.payload.tools.some(x=>x.name==='read_document'));assert(!req.payload.tools.some(x=>x.name==='view_pdf_page'));
   const out=await call('read_document',{id:'A1',start:2,end:2});assert.match(out.payload.input.at(-1).output,/主频 \| 112MHz/);
   await reply('对照 [F2]');assert.match(p.turns[1].fileCitations[0].label,/表 1/);
+  const next=await send('实验.docx 的表格呢？');
+  assert.doesNotMatch(JSON.stringify(next.payload),/112MHz|芯片 & 频率/);
+  const again=await call('read_document',{id:'A1',start:2,end:2});
+  assert.match(again.payload.input.at(-1).output,/112MHz/);
 });
 test('pptx follows relationships instead of filenames and includes notes',async t=>{
-  const {add,send,call}=await setup(t);
+  const {add,send,call,reply}=await setup(t);
   const data=zip({
     'ppt/presentation.xml':'<p:presentation><p:sldIdLst><p:sldId id="88" r:id="k1"/><p:sldId r:id="k0"/></p:sldIdLst></p:presentation>',
     'ppt/_rels/presentation.xml.rels':rel('slides/slide1.xml','slides/slide2.xml'),
@@ -45,6 +49,9 @@ test('pptx follows relationships instead of filenames and includes notes',async 
   await add('演示.pptx',data);await send('讲讲这个 PPT');
   const req=await call('read_slides',{id:'A1',start:1,end:1});
   const out=req.payload.input.at(-1).output;assert.match(out,/first.+演讲备注.+speaker/);assert(!out.includes('second'));
+  await reply('已核实 [F2]');
+  const next=await send('演示.pptx 的第1张幻灯片');assert.doesNotMatch(JSON.stringify(next.payload),/speaker/);
+  assert.match((await call('read_slides',{id:'A1',start:1,end:1})).payload.input.at(-1).output,/speaker/);
 });
 const tableData=()=>zip({
   'xl/workbook.xml':'<workbook><sheets><sheet name="数据" r:id="k0"/><sheet name="另表" r:id="k1"/></sheets></workbook>',
@@ -61,6 +68,10 @@ for(const [operation,result] of [['sum',11000],['count',1001],['min',1],['max',1
   const next=await call('calculate_table',{id:'A1',sheet:'数据',range:'B2:B1002',operation});
   assert(next.payload.input.at(-1).output.includes(operation+'='+result));
   await reply('统计结果 [F2]');assert.equal(p.turns[1].fileCitations[0].label,'数据 · B2:B1002');
+  const nextTurn=await send('试验.xlsx 的工作表呢？');assert.doesNotMatch(JSON.stringify(nextTurn.payload),/表头|另表|10000/);
+  assert.match((await call('list_sheets',{id:'A1'})).payload.input.at(-1).output,/另表/);
+  const calc=await call('calculate_table',{id:'A1',sheet:'数据',range:'B2:B1002',operation},'again');
+  assert(calc.payload.input.at(-1).output.includes(operation+'='+result));
 });
 test('cached formula disclosed, missing results never silently treated as zero',async t=>{
   const {add,send,call}=await setup(t);await add('统计.xlsx',tableData());await send('统计结果');

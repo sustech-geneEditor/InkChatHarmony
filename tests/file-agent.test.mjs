@@ -82,8 +82,11 @@ test('scanned image OCR fallback requested explicitly uses local result only',as
 });
 test('no permission to upload an OCR-only photo via a later tool call',async t=>{
   const {p,add,send,call}=await setup(t);await add('scan.jpg');const ref=p.fileCards[0].ref;ref.ocr=true;p.setDraftFiles([ref]);
-  await send();const req=await call('view_image',{id:'A1',region:'full'});
-  assert.match(req.payload.input.at(-1).output,/blocked/);assert(!JSON.stringify(req.payload).includes('input_image'));
+  const first=await send();assert(!first.payload.tools.some(tool=>tool.name==='view_image'));
+  const session=p.tasks.state(p.current).active.files;
+  const denied=await session.execute('view_image',JSON.stringify({id:'A1',region:'full'}));
+  assert.match(denied.text,/blocked/);assert.deepEqual(denied.images,[]);
+  const req=await call('view_image',{id:'A1',region:'full'});assert(!JSON.stringify(req.payload).includes('input_image'));
 });
 test('image region evidence is bound to the requested crop',async t=>{
   const {add,send,call,reply,p}=await setup(t);await add('pic.png');await send();
@@ -123,13 +126,15 @@ test('attachment-only queue editing, withdrawal and successful advance keep file
   assert(!JSON.stringify(db.readTurns(p.current)).includes('queued-B'));await reply('A-ok');
   assert.match(lastText(last())[0].text,/queued-B/);await reply();assert.equal(p.turns.length,4);
 });
-test('interruption includes the original attachment plus visible fragment and continues FIFO',async t=>{
-  const {p,add,send,reply,last}=await setup(t);await add('A.txt','first-original');const a=await send('A');
+test('interruption links the original attachment plus visible fragment and continues FIFO',async t=>{
+  const {p,add,send,reply,last,call}=await setup(t);await add('A.txt','first-original');const a=await send('A');
   await add('B.txt','second-queued');await send('B');
   p.tasks.state(p.current).active.partial='可见草稿';
   await add('D.txt','new-interruption');const d=await send('D',true);
   assert(a.destroyed);const message=JSON.stringify(d.payload);
-  assert.match(message,/first-original/);assert.match(message,/new-interruption/);assert.match(message,/可见草稿/);
+  assert.doesNotMatch(message,/first-original/);assert.match(message,/new-interruption/);assert.match(message,/可见草稿/);
+  assert.match(lastText(d)[0].text,/"name":"A.txt".*?"current":false/);
+  const old=await call('read_file',{id:'A2',start:1,end:1});assert.match(old.payload.input.at(-1).output,/first-original/);
   assert.doesNotMatch(message,/second-queued/);await reply('D-ok');assert.match(JSON.stringify(last().payload),/second-queued/);
 });
 test('attachment-only queue after process loss is restored paused, no automatic send',async t=>{
@@ -239,18 +244,25 @@ test('an exact code hit in a single indexed block past line 200 is visible witho
   assert.match(lastText(r)[0].text,/357 \| return RefCountLimit/);
 });
 test('question about a named file does not resend other visuals',async t=>{
-  const {add,send,reply}=await setup(t);await add('pic.png');await add('work.md','material from selected note');await send();await reply();
-  const next=await send('WORK.md 的要点呢？');assert.match(lastText(next)[0].text,/material from selected note/);
+  const {add,send,reply,call}=await setup(t);await add('pic.png');await add('work.md','material from selected note');await send();await reply();
+  const next=await send('WORK.md 的要点呢？');assert.doesNotMatch(JSON.stringify(next.payload),/material from selected note|pic.png|data:image/);
+  const read=await call('read_file',{id:'A1',start:1,end:1});assert.match(read.payload.input.at(-1).output,/material from selected note/);
   assert.equal(lastText(next).length,1);
 });
 test('mixed follow-ups distinguish numbered pictures and focus the cited PDF page',async t=>{
-  const {x,p,add,send,reply}=await setup(t);x.media.pages=['first page in source','second page in source','third page in source'];
+  const {x,p,add,send,reply,call}=await setup(t);x.media.pages=['first page in source','second page in source','third page in source'];
   await add('one.png');const img=await add('two.png');const pdf=await add('ref.pdf');await send('帮我看看');await reply();
-  let r=await send('第二张里有什么');assert.equal(lastText(r).length,2);await reply();
+  let r=await send('第二张里有什么');assert.equal(lastText(r).length,1);
+  assert.doesNotMatch(JSON.stringify(r.payload),/one.png|data:image|ref.pdf/);
+  r=await call('view_image',{id:'A1',region:'full'});assert.equal(lastText(r)[1].type,'input_image');await reply();
   assert.equal(p.turns.at(-1).fileCitations[0].id,img.meta.id);
   r=await send('第二页写的啥');assert.equal(lastText(r).length,1);
-  assert.match(lastText(r)[0].text,/second page in source/);await reply();assert.equal(p.turns.at(-1).fileCitations[0].id,pdf.meta.id);
-  r=await send('下一页');assert.match(lastText(r)[0].text,/third page in source/);assert.equal(lastText(r).length,1);
+  assert.doesNotMatch(JSON.stringify(r.payload),/page in source/);
+  r=await call('read_pdf_pages',{id:'A1',start:2,end:2});
+  assert.match(r.payload.input.at(-1).output,/second page in source/);await reply();assert.equal(p.turns.at(-1).fileCitations[0].id,pdf.meta.id);
+  r=await send('下一页');assert.match(lastText(r)[0].text,/"focus":3/);assert.equal(lastText(r).length,1);
+  assert.doesNotMatch(JSON.stringify(r.payload),/page in source/);
+  r=await call('read_pdf_pages',{id:'A1',start:3,end:3});assert.match(r.payload.input.at(-1).output,/third page in source/);
 });
 test('explicitly ignoring attachments suppresses the file session and the file answer',async t=>{
   const {add,send,reply}=await setup(t);await add('photo.png');await send('看图');await reply('SECRET_IMAGE_BRIEF');

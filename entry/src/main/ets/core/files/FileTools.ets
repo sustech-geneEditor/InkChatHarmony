@@ -26,7 +26,7 @@ export function fileDefinitions(visual: boolean, kinds: string[] = []): ToolDefi
     fileTool('get_file_info', '查看指定附件的类型、尺寸或页数。', { id: id }),
     fileTool('search_file', '在文本、代码、PDF、Office 或表格中按关键词查找，返回带来源的片段。',
       { id: id, query: { type: 'string', description: '1～80 字的普通关键词。' } }),
-    fileTool('read_file', '按行读取文本或代码，一次不超过 200 行。', { id: id, start: start, end: end }),
+    fileTool('read_file', '按行读取文本或代码，一次不超过 200 行。仅文字图片用 start=end=1 获取 OCR 结果。', { id: id, start: start, end: end }),
     fileTool('read_pdf_pages', '提取指定 PDF 页的文字，扫描页使用本地识别，最多 4 页。', { id: id, start: start, end: end })
   ];
   if (visual) {
@@ -53,8 +53,8 @@ export function fileDefinitions(visual: boolean, kinds: string[] = []): ToolDefi
   }
   return tools.filter((tool: ToolDefinition): boolean => {
     if (!kinds.length) { return true; }
-    if (tool.name === 'read_file') { return kinds.includes('text') || kinds.includes('code'); }
-    if (tool.name === 'search_file') { return kinds.some((k: string): boolean => k !== 'image'); }
+    if (tool.name === 'read_file') { return kinds.includes('text') || kinds.includes('code') || kinds.includes('ocr'); }
+    if (tool.name === 'search_file') { return kinds.some((k: string): boolean => k !== 'image' && k !== 'ocr'); }
     if (tool.name === 'read_pdf_pages' || tool.name === 'view_pdf_page') { return kinds.includes('pdf'); }
     if (tool.name === 'view_image') { return kinds.includes('image'); }
     return true;

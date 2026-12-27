@@ -733,7 +733,7 @@ export class TaskManager {
       if (task.files) {
         initial = '';
         try {
-          await task.files.prepare(item.text);
+          await task.files.prepare(item.text, item.approvedHistory);
         } catch (error) {
           this.finish(task, '', fileIssue(error as Error), false);
           return;
@@ -1337,6 +1337,7 @@ export class TaskManager {
       }
       const updated = JSON.parse(JSON.stringify(q)) as QueueMessage;
       updated.text = text.trim();
+      updated.approvedHistory = undefined;
       updated.web = q.web && webPermission(text) !== 'blocked' &&
         (id !== TEMPORARY_ID || webPermission(text) === 'explicit');
       updated.memory = q.memory && !skipMemory(text);

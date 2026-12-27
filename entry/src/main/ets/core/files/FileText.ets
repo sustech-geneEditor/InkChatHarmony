@@ -147,7 +147,10 @@ export function requestedPages(question: string): PageSpan[] {
   const result: PageSpan[] = [];
   const zh = /第\s*[零〇一二两三四五六七八九十百千\d]{1,9}(?:\s*页?\s*(?:至|到|[-–—~～、，,和与])\s*第?\s*[零〇一二两三四五六七八九十百千\d]{1,9})*\s*页/g;
   const en = /\b(?:pages?\s*|pp?(?:\.\s*|\s+))\d{1,6}(?:\s*(?:to|[-–—~,])\s*\d{1,6})*\b/gi;
-  const matches: string[] = question.match(zh) ?? [];
+  // “看一下12页” and “12–14页” refer to positions. Keep counts such as
+  // “共26页”, “前3页” and cell references out of the page selector.
+  const normalized = question.replace(/(^|[\s，。！？、,:：?]|一下|看看|翻到|打开|看|读|讲讲|解释|还有|查|从|在|的|pptx?|pdf)([1-9]\d{0,5}|[一二两三四五六七八九十百千][零〇一二两三四五六七八九十百千]{0,8})(?=\s*(?:(?:至|到|[-–—~～、，,和与])\s*第?\s*[零〇一二两三四五六七八九十百千\d]{1,9}\s*)*页)/gi, '$1第$2');
+  const matches: string[] = normalized.match(zh) ?? [];
   for (const part of question.match(en) ?? []) { matches.push(part); }
   for (const match of matches) {
     const expression = match.replace(/\b(?:pages?|pp?\.?)\s*/i, '').replace(/[第页\s]/g, '');

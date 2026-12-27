@@ -2082,7 +2082,8 @@ struct Index {
     } else {
       this.linkedFiles = targets;
     }
-    this.fileHint = followLabel(this.linkedFiles, scope, this.draft);
+    const label = followLabel(this.linkedFiles, scope, this.draft);
+    this.fileHint = label ? (this.tasks.capabilities.localOnly(this.config) ? '历史附件 · ' : '按需读取 · ') + label : '';
   }
 
   private unlinkDraft(): void {
@@ -2452,7 +2453,8 @@ struct Index {
     } catch (error) { this.notice = fileIssue(error as Error); }
   }
 
-  private async submit(picked: string = '', interrupt: boolean = false, approved?: ReadingPlan, textOnly: boolean = false): Promise<void> {
+  private async submit(picked: string = '', interrupt: boolean = false, approved?: ReadingPlan, textOnly: boolean = false,
+    approvedHistory: string[] = []): Promise<void> {
     if (this.tasks.imports.blocked(this.current)) {
       this.notice = '请等附件就绪，重试或移除出错的项目。';
       return;
@@ -2527,6 +2529,21 @@ struct Index {
           }
           approved = plan;
         }
+        if (!withFiles && !approved && selected.length && this.tasks.capabilities.localOnly(this.config)) {
+          const ids = selected.map((card: FileCard): string => card.meta.id);
+          if (!ids.every((id: string): boolean => approvedHistory.includes(id))) {
+            const names = selected.map((card: FileCard): string => card.meta.name).join('、');
+            this.getUIContext().showAlertDialog({
+              title: '本轮再次发送附件内容？',
+              message: '当前连接未启用文件工具。手机会从「' + names + '」准备图片或相关内容发给模型，可能增加费用。只想聊天可以返回点 × 取消关联。',
+              primaryButton: { value: '返回', action: () => {} },
+              secondaryButton: { value: '仅本轮发送', action: () => {
+                if (live()) { this.submit(picked, interrupt, approved, textOnly, ids); }
+              } }
+            });
+            return;
+          }
+        }
       } catch (error) {
         if (live()) { this.notice = fileIssue(error as Error); }
         return;
@@ -2598,6 +2615,7 @@ struct Index {
     q.text = message;
     q.files = files;
     q.ignoreFiles = ignored;
+    if (approvedHistory.length && !ignored && !withFiles) { q.approvedHistory = approvedHistory.slice(); }
     if (withFiles && !approved && !textOnly) {
       q.nativePdfs = prior.filter((card: FileCard): boolean => card.nativePdf &&
         this.tasks.capabilities.nativePdf(this.config, card, message)).map((card: FileCard): string => card.ref.id);
@@ -2992,8 +3010,10 @@ struct Index {
           Image($r('app.media.folder')).width(16).height(16).fillColor($r('app.color.source'))
           Text(this.fileHint).fontSize(13).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
             .fontColor($r('app.color.source')).layoutWeight(1).onClick(() => this.inspectLink())
-          Button('×').accessibilityText('取消本轮附件关联').fontSize(20).width(36).height(36)
-            .fontColor($r('app.color.secondary')).backgroundColor(Color.Transparent).onClick(() => this.unlinkDraft())
+          Button({ type: ButtonType.Circle }) {
+            Image($r('app.media.attachment_close')).width(20).height(20).fillColor($r('app.color.secondary'))
+          }.width(44).height(44).padding(0).flexShrink(0).backgroundColor(Color.Transparent)
+            .accessibilityText('取消本轮附件关联').onClick(() => this.unlinkDraft())
         }.width('100%').padding({ left: 16, right: 8 })
       }
       if (this.fileCards.length) {

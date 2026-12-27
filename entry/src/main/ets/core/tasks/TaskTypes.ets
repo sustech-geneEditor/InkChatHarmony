@@ -57,6 +57,7 @@ export class QueueMessage {
   text: string = '';
   files: FileRef[] = [];
   ignoreFiles: boolean = false;
+  approvedHistory?: string[];
   nativePdfs?: string[];
   textOnlyFiles: boolean = false;
   reading?: ReadingPlan;

@@ -17,6 +17,7 @@ const FILE_BYTES_BUDGET: number = 20 * 1024 * 1024;
 
 export class FileScope {
   refs: FileRef[] = [];
+  fresh: number = 0;
   chosen: number = 0;
   recent: number = 0;
   previous: boolean = false;
@@ -51,6 +52,7 @@ export function sentScope(turns: Turn[], cutAt: number = -1): FileScope {
     scope.anchorPage = cited[cited.length - 1].page;
   }
   add(turns.length - 1);
+  scope.fresh = scope.refs.length;
   if (cutAt >= 0) { add(cutAt); }
   scope.chosen = scope.refs.length;
   for (let i = turns.length - 2; i >= 0; i--) {
@@ -71,6 +73,7 @@ interface ManifestEntry {
   name: string;
   type: string;
   current: boolean;
+  focus?: number;
   pages?: number;
   lines?: number;
   size?: string;
@@ -107,7 +110,10 @@ export function fileTargets(cards: FileCard[], scope: FileScope, question: strin
   if (named.length) { return named; }
   const complete = fullReading(question);
   const pages = requestedPages(question);
-  if (!complete && !pages.length && !refersToFiles(question) &&
+  const deck = /幻灯片|课件|讲义|演示文稿|\b(?:pptx?|slides?|deck)\b/i.test(question);
+  const format = deck || /\b(?:docx?|word|xlsx?|excel|csv|tsv|pdf|markdown)\b/i.test(question) &&
+    /文档|这里|[这那]个|发的|上传|看到|读取|上次|刚才|之前|打开|表格|内容|[行列段页]|单元格|工作表|计算|数据/i.test(question);
+  if (!complete && !pages.length && !format && !refersToFiles(question) &&
     !(scope.previous && /论文|上面|刚才|其中|作者|摘要|结论|图表|表格|公式|课本|这段|这个图|这里|这页|这个方法|这个芯片|这块芯片|该芯片|芯片的(?:官方|资料|手册|型号|引脚)|这块板|这段接线|这组数据|这次实验|这个实验|代码里|颜色|背景色|图里|画面|右上|左上|左下|右下|识别|字号|像素|OCR|figure\s*\d|\[F\d+\]/i.test(question))) {
     return [];
   }
@@ -118,7 +124,16 @@ export function fileTargets(cards: FileCard[], scope: FileScope, question: strin
   const wantPage = !!pages.length || !!explicitPage(question, true) || /pdf|上一页|下一页/i.test(question);
   const wantLine = !!explicitPage(question, false) || /代码|源码/.test(question);
   const wantPhoto = /照片|这张图|这幅图|截图|第\s*[一二三四五六七八九十\d]+\s*张|上图|\bimage\b/i.test(question);
-  const wantSlide = /幻灯片|ppt|上一张|下一张/i.test(question);
+  const wantSlide = deck || /上一张|下一张/i.test(question);
+  // “PPT” may be a PDF export. Prefer the active deck over an older file
+  // with the literal extension. A page may likewise mean a slide.
+  const presentation = wantSlide || (wantPage && !/pdf/i.test(question));
+  const recentDeck = presentation && !complete && !/对比|比较|各自|分别|一起|所有|全部|两份/.test(question) ?
+    relatedCards(cards, scope).filter((c: FileCard): boolean => c.meta.kind === 'slides' || c.meta.kind === 'pdf') : [];
+  if (recentDeck.length && !wantLine && !wantPhoto && !/工作表|单元格|excel|xlsx|docx/i.test(question)) {
+    const slides = recentDeck.filter((c: FileCard): boolean => c.meta.kind === 'slides');
+    return deck && slides.length ? slides : recentDeck;
+  }
   const wantTable = /(?:工作表|单元格|表格|excel|xlsx|csv)/i.test(question);
   const wantWord = /(?:文档|段落|第\s*[零一二三四五六七八九十\d]+段|word|docx)/i.test(question);
   const selected = cards.filter((c: FileCard): boolean => {
@@ -139,12 +154,17 @@ export function fileTargets(cards: FileCard[], scope: FileScope, question: strin
     const recent = selected.filter((card: FileCard): boolean => cards.indexOf(card) < scope.recent);
     return recent.length ? recent.slice(0, 4) : [selected[0]];
   }
+  if (deck) { return cards.filter((c: FileCard): boolean => c.meta.kind === 'pdf').slice(0, 1); }
   if ((wantSlide || wantPhoto || wantPage) && cards[0]?.meta.kind === 'slides' && !/图片|照片/.test(question)) { return [cards[0]]; }
   if (wantPage || wantPhoto || wantLine || complete) { return []; }
   return relatedCards(cards, scope);
 }
 
 export function continuesFileAnswer(scope: FileScope, question: string): boolean {
+  if (/忽略|换个话题|不用看|不要看|不要再|ignore\b/i.test(question)) { return false; }
+  if (scope.previous && /(?:还|能|可以|是否|现在|刚刚|之前).{0,8}(?:看到|看见|读到|读取|打开|找得到|看得到)(?:它|吗|嘛|了|这|那|内容|[?？]|$)|上下文里|上(?:一轮|次)发|刚(?:才|刚)传|(?:这个|那个|它|里面|这部分|那部分|这一段|那一段).{0,8}(?:讲|说|解释|意思|怎么|为什么|啥|内容)|^(?:讲讲|解释一下|分析一下|具体点|说人话|没看懂|没听懂|看不懂|什么意思|还有吗|接着说|说详细点|展开讲)[？?。！!]*$/i.test(question.trim())) {
+    return true;
+  }
   return scope.previous && /^(?:那我应该怎么改|那该怎么改|我该怎么改|那应该怎么改|怎么修改|要怎么改|再(?:详细|说|讲|解释|分析|展开)|继续|为什么[呢吗？?]*$|什么意思|详细一点|展开说|然后呢|还有呢|你确定|把上面|上次提到|能不能再|请再|记住(?:这|它|刚才|上面)|请记住(?:这|它|刚才|上面)|tell me more|continue|why\??$|explain that)/i.test(question.trim());
 }
 
@@ -152,7 +172,7 @@ export function chooseFileFirst(cards: FileCard[], question: string): boolean {
   if (cards.length < 2 || fullReading(question) || /对比|比较|各自|分别|都|全部|所有|一起|结合|两[份张个]|[这那]些|之间|同时|[与和及]|\bcompare\b/i.test(question)) {
     return false;
   }
-  return /[这那该][一]?[页本份个篇张幅]|[上下]一[页张]|第\s*[一二三四五六七八九十百千\d]+\s*[页行章段]|这里|\bthis (file|document|image)\b/i.test(question);
+  return !!requestedPages(question).length || /[这那该][一]?[页本份个篇张幅]|[上下]一[页张]|第\s*[一二三四五六七八九十百千\d]+\s*[页行章段]|这里|\bthis (file|document|image)\b/i.test(question);
 }
 
 export function followPosition(card: FileCard, scope: FileScope, question: string): number {
@@ -161,7 +181,7 @@ export function followPosition(card: FileCard, scope: FileScope, question: strin
   if (card.meta.kind === 'image') { return 0; }
   const desired = slide ? question.replace(/(?:张幻灯片|张|页)/g, '行') :
     (card.meta.kind === 'word' ? question.replace(/段/g, '行') : question);
-  const explicit = (pdf ? requestedPages(question)[0]?.first : 0) || explicitPage(desired, pdf);
+  const explicit = (pdf || slide ? requestedPages(question)[0]?.first : 0) || explicitPage(desired, pdf);
   if (explicit) { return explicit; }
   if (scope.anchorId === card.meta.id && scope.anchorPage) {
     const offset = (pdf || slide) && /[上下]一[页张]/.test(question) ? (question.includes('下一') ? 1 : -1) : 0;
@@ -232,22 +252,25 @@ export class FileSession {
   }
 
   definitions(): ToolDefinition[] {
-    return this.contextOnly ? [] : fileDefinitions(this.visuals, this.cards.map((card: FileCard): string => card.meta.kind));
+    return this.contextOnly ? [] : fileDefinitions(this.visuals, this.cards.map((card: FileCard): string =>
+      card.meta.kind === 'image' && (card.ref.ocr || this.fallback) ? 'ocr' : card.meta.kind));
   }
 
   publicTopic(q: string): boolean {
     return publicFileTopic(q, this.cards.map((card: FileCard): string => card.meta.name));
   }
 
-  private manifest(i: number): ManifestEntry {
+  private manifest(i: number, details: boolean = false): ManifestEntry {
     const card = this.cards[i];
     const meta = card.meta;
-    const entry: ManifestEntry = { id: 'A' + (i + 1), name: meta.name, type: fileTitle(meta.kind), current: i < this.scope.chosen };
+    const entry: ManifestEntry = { id: 'A' + (i + 1), name: meta.name, type: fileTitle(meta.kind), current: i < this.scope.fresh };
+    const expanded = entry.current || details;
+    if (this.anchor?.id === meta.id && this.anchor.focus) { entry.focus = this.anchor.focus; }
     if (meta.kind === 'pdf') {
       entry.pages = meta.pages;
       if (this.limitedPages) {
         entry.allowed_pages = this.wanted.map((s: PageSpan): string => s.first + '–' + s.last);
-      } else if (meta.outline?.length) { entry.outline = meta.outline.slice(0, 24); }
+      } else if (expanded && meta.outline?.length) { entry.outline = meta.outline.slice(0, 24); }
     } else if (meta.kind === 'image') {
       entry.size = meta.width + 'x' + meta.height;
       const parts = pictureSlices(meta.width, meta.height);
@@ -257,8 +280,8 @@ export class FileSession {
     } else {
       entry.lines = meta.lines;
     }
-    if (meta.warning) { entry.note = meta.warning; }
-    if (meta.sheets) { entry.sheets = meta.sheets.map(sheetLabel); }
+    if (expanded && meta.warning) { entry.note = meta.warning; }
+    if (expanded && meta.sheets) { entry.sheets = meta.sheets.map(sheetLabel); }
     if (card.ref.ocr || (!this.visuals && !this.nativePdfs.includes(meta.id))) { entry.text_only = true; }
     return entry;
   }
@@ -503,7 +526,7 @@ export class FileSession {
     }
     if (meta.kind === 'word' || meta.kind === 'slides') {
       const desired = meta.kind === 'word' ? question.replace(/段/g, '行') : question.replace(/(?:张幻灯片|张|页)/g, '行');
-      let line = explicitPage(desired, false) || card.ref.focus;
+      let line = (meta.kind === 'slides' ? this.wanted[0]?.first : 0) || explicitPage(desired, false) || card.ref.focus;
       if (meta.id === this.scope.anchorId && /[上下]一[页张]/.test(question)) {
         line = this.scope.anchorPage + (question.includes('下一') ? 1 : -1);
         if (line < 1) { this.record(packet, '已经是第一张。'); return; }
@@ -545,7 +568,7 @@ export class FileSession {
     }
   }
 
-  async prepare(question: string): Promise<void> {
+  async prepare(question: string, approvedHistory: string[] = []): Promise<void> {
     const count = this.scope.chosen;
     const targets = fileTargets(this.cards, this.scope, question);
     // History stays private outside this turn's file selection. A broad continuation can request
@@ -558,13 +581,26 @@ export class FileSession {
     this.wanted = requestedPages(question);
     this.limitedPages = this.wanted.length > 0 && this.cards.some((c: FileCard): boolean => c.meta.kind === 'pdf') &&
       /只|仅|限于|限定|不得超出|不用看其他|不要看其[他它]|\bonly\b/i.test(question);
+    // A link, including one inherited from an interrupted turn, authorizes tools,
+    // not another upload. Resolve relative pages without reading the document.
+    const samples = targets.filter((card: FileCard, i: number): boolean => i < this.scope.fresh ||
+      (this.contextOnly && approvedHistory.includes(card.meta.id)));
+    const deferred = this.cards.length > samples.length;
+    if (deferred && this.cards.length === 1 && !this.anchor) {
+      const card = this.cards[0];
+      const pos = followPosition(card, this.scope, question);
+      if (pos > 0 && pos <= (card.meta.kind === 'pdf' ? card.meta.pages : card.meta.lines)) { this.remember(card, pos); }
+    }
     this.packet.text = '本轮附件清单（仅已发送的文件）：' + this.list(Math.max(count, 12)) +
+      (deferred ? (this.contextOnly ? '\n未附内容的历史文件只能参考已有对话，需原文请用户重新添加。' :
+        '\ncurrent=false 仅为本对话历史文件索引，文件仍可按编号读取。focus 是本轮定位的页、幻灯片、段或行号。用户问指定页内容时请先调用相应工具核实，PDF 格式的课件用 read_pdf_pages。不要因未附正文要求重复上传。' +
+        (this.cards.some((c: FileCard): boolean => c.meta.kind === 'image') ? '普通图片用 view_image，仅文字图片用 read_file(start=end=1)。' : '')) : '') +
       '\n以下仅是本轮实际提供的内容，其他部分未自动阅读。';
-    const total = targets.length;
+    const total = samples.length;
     if (!total) { return; }
-    this.status(fileStage(targets));
+    this.status(fileStage(samples));
     for (let i = 0; i < total; i++) {
-      const at = this.cards.indexOf(targets[i]);
+      const at = this.cards.indexOf(samples[i]);
       if (at >= Math.max(count, 12)) { this.packet.text += '\n' + JSON.stringify(this.manifest(at)); }
       await this.sample(this.packet, at, question, Math.floor(11000 / total));
     }
@@ -590,7 +626,9 @@ export class FileSession {
     }
     const i = Number(args.id?.slice(1)) - 1;
     const card = this.cards[i];
-    if (!card || !fileCallFits(name, args, card.meta) || (card.ref.ocr && name.startsWith('view_'))) {
+    const readOcr = card && card.meta.kind === 'image' && (card.ref.ocr || this.fallback) &&
+      name === 'read_file' && args.start === 1 && args.end === 1;
+    if (!card || (!readOcr && !fileCallFits(name, args, card.meta)) || (card.ref.ocr && name.startsWith('view_'))) {
       result.text = FILE_BLOCKED;
       return result;
     }
@@ -605,12 +643,14 @@ export class FileSession {
       }
     }
     if (name === 'get_file_info') {
-      const info = this.manifest(i);
+      const info = this.manifest(i, true);
       if (!this.limitedPages && meta.outline?.length) { info.outline = meta.outline; }
       result.text = JSON.stringify(info);
     } else if (name === 'list_sheets') {
       this.status('table');
-      this.record(result, JSON.stringify(this.manifest(i)));
+      this.record(result, JSON.stringify(this.manifest(i, true)));
+    } else if (readOcr) {
+      await this.photo(result, i, 'full', 'ocr');
     } else if (name === 'read_cells' || name === 'calculate_table') {
       await this.cells(result, i, args.sheet ?? '', args.range ?? '', args.operation ?? '');
     } else if (['read_file', 'read_document', 'read_slides'].includes(name)) {

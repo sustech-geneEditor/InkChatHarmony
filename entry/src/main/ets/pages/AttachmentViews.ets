@@ -70,8 +70,9 @@ export struct FileStrip {
             }.onClick(() => this.onPreview(card.ref)).accessibilityText('预览 ' + card.meta.name)
             }
             if (this.removable) {
-              Button('×', { type: ButtonType.Circle }).width(36).height(36).padding(0).fontSize(20)
-                .backgroundColor(Color.Transparent).fontColor($r('app.color.secondary'))
+              Button({ type: ButtonType.Circle }) {
+                Image($r('app.media.attachment_close')).width(20).height(20).fillColor($r('app.color.secondary'))
+              }.width(44).height(44).padding(0).flexShrink(0).backgroundColor(Color.Transparent)
                 .accessibilityText('移除 ' + card.meta.name).onClick(() => this.onRemove(card.meta.id))
             }
           }.height(64).borderRadius(17).padding({ left: 8, right: this.removable ? 2 : 8 })
