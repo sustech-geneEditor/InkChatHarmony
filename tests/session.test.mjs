@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import { runtime, base, other, fixture, deliver, successful, splitTime } from './harness.mjs';
 
@@ -252,6 +253,23 @@ scenario('pre-feature chat archive opens unchanged, never scanned as preferences
   assert(!t.exists(t.archive+'.tmp'));
   t.fail='';
   next.aboutToDisappear();
+});
+
+scenario('memory directory preserves all tab identities, recent ordering and search across filter changes',async t=>{
+  const view=new t.MemoryPanel();
+  const source=readFileSync(new URL('../entry/src/main/ets/pages/MemoryPanel.ets',import.meta.url),'utf8');
+  const tabs=source.slice(source.indexOf("ForEach(['', 'recent']"),source.indexOf('if (!this.visibleTopics().length)'));
+  assert.match(tabs,/=> 'tab-' \+ \(type \|\| 'all'\)\)/);
+  const kinds=['user','feedback','project','reference'];
+  view.topics=kinds.map((type,i)=>Object.assign(new t.Topic(),{type,title:'topic '+i,updated:i}));
+  view.scope={notes:[]};
+  for(const filter of ['recent',...kinds,'recent','']){
+    view.filter=filter;
+    assert.deepEqual(Array.from(view.visibleTopics(),x=>x.type),
+      filter==='recent'?[...kinds].reverse():filter?[filter]:kinds);
+  }
+  view.filter='recent';view.query='topic 2';
+  assert.deepEqual(Array.from(view.visibleTopics(),x=>x.type),['project']);
 });
 
 scenario('memory management methods: toggle consent, search, pin, edit, confirm removal, no network', async (t,p)=>{

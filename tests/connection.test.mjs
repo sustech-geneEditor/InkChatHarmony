@@ -207,6 +207,82 @@ scenario('failed rotation or archive pointer commit retains previous working ite
   await deliver(t.requests[0],successful());
 });
 
+scenario('rotation uses an exact alias and does not require the service to accept compound delete filters',async(t,p,boot)=>{
+  await configure(p);
+  const old=p.connectionId;
+  const remove=t.asset.remove.bind(t.asset);
+  t.asset.remove=async q=>{
+    if(q.size!==1 || !q.has(t.asset.Tag.ALIAS))throw Object.assign(new Error(),{code:401});
+    await remove(q);
+  };
+  await configure(p,second);
+  assert.notEqual(p.connectionId,old);
+  assert.deepEqual([...t.asset.records.keys()],[p.connectionId]);
+  const reopened=boot();await settle();
+  assert(reopened.configured && !reopened.orphaned && !reopened.vaultNotice);
+});
+
+scenario('cleanup checks the result even after apparent success and clears stale errors on retry',async(t,p)=>{
+  await configure(p);
+  const remove=t.asset.remove.bind(t.asset);
+  t.asset.remove=async ()=>{};
+  await configure(p,second);
+  await settle();
+  assert(p.orphaned);
+  const reads=t.asset.reads;
+  p.formError='stale';
+  await p.cleanupOld();
+  assert(!p.formError && p.orphaned && p.vaultNotice.includes('删除未完成'));
+  assert(!p.vaultNotice.includes('解锁'));
+  t.asset.remove=remove;
+  await p.cleanupOld();
+  assert(!p.orphaned && !p.vaultNotice && p.configured);
+  assert.equal(t.asset.reads,reads);
+  assert.deepEqual([...t.asset.records.keys()],[p.connectionId]);
+});
+
+scenario('one failed deletion leaves others removable and reports only the numeric service error',async(t,p)=>{
+  await configure(p);
+  const old=p.connectionId;
+  t.asset.fail='remove';
+  await configure(p,second);
+  await configure(p);
+  t.asset.fail='';
+  const remove=t.asset.remove.bind(t.asset);
+  t.asset.remove=async q=>{
+    if(new TextDecoder().decode(q.get(t.asset.Tag.ALIAS))===old)
+      throw Object.assign(new Error(second),{code:24000008});
+    await remove(q);
+  };
+  await p.cleanupOld();
+  assert(p.orphaned && p.vaultNotice.includes('24000008') && !p.vaultNotice.includes(second));
+  assert.deepEqual([...t.asset.records.keys()],[old,p.connectionId]);
+  t.asset.remove=remove;
+  await p.cleanupOld();
+  assert.deepEqual([...t.asset.records.keys()],[p.connectionId]);
+});
+
+scenario('metadata pagination keeps the active connection beyond row 100 and excludes other markers',async(t,p)=>{
+  await configure(p);
+  const {records,Tag}=t.asset;
+  const row=records.get(p.connectionId);
+  records.clear();
+  for(let i=0;i<101;i++){
+    const alias='inkchat.v1.00000000-0000-0000-0000-'+String(i).padStart(12,'0');
+    const copy=new Map(row).set(Tag.ALIAS,new TextEncoder().encode(alias));
+    if(i===0)copy.set(Tag.DATA_LABEL_CRITICAL_1,new TextEncoder().encode('unrelated'));
+    records.set(alias,copy);
+  }
+  const other=[...records.keys()][0];
+  records.set(p.connectionId,row);
+  await p.checkVault();
+  assert(p.orphaned && p.configured);
+  await p.vault.remove(other);
+  await p.cleanupOld();
+  assert.deepEqual([...records.keys()],[other,p.connectionId]);
+  assert(!p.orphaned && p.configured);
+});
+
 scenario('failed cleanup leaves inactive orphan, cold start makes it discoverable, explicit cleanup keeps live id', async (t,p,boot) => {
   await configure(p);
   const old = p.connectionId;

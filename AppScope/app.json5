@@ -2,8 +2,8 @@
   "app": {
     "bundleName": "com.inkchat.mobile",
     "vendor": "InkChat",
-    "versionCode": 3030001,
-    "versionName": "3.3.0",
+    "versionCode": 3030002,
+    "versionName": "3.3.1",
     "icon": "$media:app_icon",
     "label": "$string:app_name"
   }

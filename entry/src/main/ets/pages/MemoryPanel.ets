@@ -304,7 +304,7 @@ export struct MemoryPanel {
             .backgroundColor(this.filter === type ? $r('app.color.ink') : $r('app.color.surface'))
             .fontColor(this.filter === type ? $r('app.color.launch_background') : $r('app.color.ink'))
             .onClick(() => { this.filter = type; this.shown = 20; })
-        }, (type: string): string => 'tab-' + type + this.filter)
+        }, (type: string): string => 'tab-' + (type || 'all'))
       }
     }.scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off).width('100%')
     if (!this.visibleTopics().length) {

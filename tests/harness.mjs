@@ -68,7 +68,7 @@ export function runtime(ui = false, v2 = false) {
   const state = { folder, path, archive, fail: '', requests: [], dialogs: [], writes: 0 };
   const records = new Map();
   const Tag = Object.fromEntries(['ALIAS','SECRET','ACCESSIBILITY','REQUIRE_PASSWORD_SET','SYNC_TYPE',
-    'DATA_LABEL_CRITICAL_1','RETURN_TYPE','AUTH_TYPE','CONFLICT_RESOLUTION'].map(name=>[name,name]));
+    'DATA_LABEL_CRITICAL_1','RETURN_TYPE','RETURN_LIMIT','RETURN_OFFSET','AUTH_TYPE','CONFLICT_RESOLUTION'].map(name=>[name,name]));
   const idOf = q=>new TextDecoder().decode(q.get(Tag.ALIAS));
   const duplicate = row=>new Map([...row].map(([k,v])=>[k,v instanceof Uint8Array?v.slice():v]));
   const fault = code => { throw Object.assign(new Error('simulated system error'),{code}); };
@@ -79,7 +79,12 @@ export function runtime(ui = false, v2 = false) {
     async query(q) {
       if(this.fail==='query') fault(24000001);
       if(q.get(Tag.RETURN_TYPE)===1) {
-        return [...records.values()].map(row=>new Map([[Tag.ALIAS,row.get(Tag.ALIAS).slice()]]));
+        const offset=q.get(Tag.RETURN_OFFSET) ?? 0;
+        const matches=[...records.values()].filter(row=>[Tag.ALIAS,Tag.DATA_LABEL_CRITICAL_1].every(tag=>
+          !q.has(tag) || Buffer.from(q.get(tag)).equals(row.get(tag))));
+        if(offset>=matches.length)fault(24000002);
+        return matches.slice(offset,offset+(q.get(Tag.RETURN_LIMIT) ?? 100))
+          .map(row=>new Map([[Tag.ALIAS,row.get(Tag.ALIAS).slice()]]));
       }
       this.reads++;
       if(this.wait) await this.wait;

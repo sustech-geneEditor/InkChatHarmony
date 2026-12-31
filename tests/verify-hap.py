@@ -45,7 +45,7 @@ def inspect(args):
         data = json.loads(archive.read("module.json"))
         app = data["app"]
         check(app["bundleName"] == old["bundleName"] == "com.inkchat.mobile", "Different bundle name")
-        check(app["versionName"] == "3.3.0" and app["versionCode"] == 3030001, "Wrong candidate version")
+        check(app["versionName"] == "3.3.1" and app["versionCode"] == 3030002, "Wrong candidate version")
         check(app["versionCode"] > old["versionCode"], "Version code is not increasing")
         perms = sorted(p["name"] for p in data["module"].get("requestPermissions", []))
         check(perms == ["ohos.permission.INTERNET", "ohos.permission.VIBRATE"], "Unexpected permission set")

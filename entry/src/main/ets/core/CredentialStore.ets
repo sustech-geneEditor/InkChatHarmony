@@ -109,23 +109,35 @@ export class CredentialStore {
     return query;
   }
 
-  async inventory(): Promise<string[]> {
-    const query: asset.AssetMap = new Map();
+  // Only enumerate our own connection metadata, never secret values. An exact
+  // lookup also verifies ownership before removing an alias from this app.
+  async inventory(id: string = ''): Promise<string[]> {
+    const query: asset.AssetMap = id ? this.queryFor(id) : new Map();
     query.set(asset.Tag.DATA_LABEL_CRITICAL_1, encodeAsset(MARKER));
     query.set(asset.Tag.RETURN_TYPE, asset.ReturnType.ATTRIBUTES);
     query.set(asset.Tag.RETURN_LIMIT, 100);
     const ids: string[] = [];
     try {
-      const entries = await asset.query(query);
-      entries.forEach((row: asset.AssetMap) => {
-        const raw = row.get(asset.Tag.ALIAS);
-        if (raw instanceof Uint8Array) {
-          const id = decodeAsset(raw);
-          if (validConnectionId(id)) {
-            ids.push(id);
-          }
+      let offset = 0;
+      while (true) {
+        if (offset > 0) {
+          query.set(asset.Tag.RETURN_OFFSET, offset);
         }
-      });
+        const entries = await asset.query(query);
+        entries.forEach((row: asset.AssetMap) => {
+          const raw = row.get(asset.Tag.ALIAS);
+          if (raw instanceof Uint8Array) {
+            const alias = decodeAsset(raw);
+            if (validConnectionId(alias)) {
+              ids.push(alias);
+            }
+          }
+        });
+        if (id || entries.length < 100) {
+          break;
+        }
+        offset += entries.length;
+      }
     } catch (error) {
       if ((error as BusinessError).code !== asset.ErrorCode.NOT_FOUND) {
         throw new VaultError((error as BusinessError).code);
@@ -196,7 +208,9 @@ export class CredentialStore {
       checked.value = '';
       return id;
     } catch (error) {
-      await this.remove(id);
+      // We just created this unique alias. A failed readback must not make
+      // rollback depend on the failing query service.
+      await this.removeOwned(id);
       throw new VaultError((error as BusinessError).code);
     }
   }
@@ -222,7 +236,21 @@ export class CredentialStore {
   }
 
   async remove(id: string): Promise<void> {
-    const query = this.queryFor(id);
+    if (!validConnectionId(id)) {
+      throw new Error('Invalid credential reference');
+    }
+    if (!(await this.inventory(id)).includes(id)) {
+      return;
+    }
+    await this.removeOwned(id);
+    if ((await this.inventory(id)).includes(id)) {
+      throw new Error('Removal not confirmed');
+    }
+  }
+
+  private async removeOwned(id: string): Promise<void> {
+    const query: asset.AssetMap = new Map();
+    query.set(asset.Tag.ALIAS, encodeAsset(id));
     try {
       await asset.remove(query);
     } catch (error) {

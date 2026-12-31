@@ -1048,29 +1048,62 @@ struct Index {
   }
 
   private async cleanupOld(): Promise<void> {
-    if (this.vaultBusy || this.hidden || this.writing || !this.directory) {
+    if (this.vaultBusy || this.hidden || !this.directory) {
       return;
     }
+    if (this.writing) {
+      this.formError = '正在保存设置，请稍后再清理。';
+      return;
+    }
+    const active = this.connectionId;
     this.lifecycle++;
     this.vaultBusy = true;
+    this.formError = '';
+    let phase = '查询';
     try {
       const ids = await this.vault.inventory();
+      let failure: number = 0;
       for (let i = 0; i < ids.length; i++) {
-        if (ids[i] !== this.connectionId) {
+        if (active !== this.connectionId || this.hidden || this.disposed) {
+          return;
+        }
+        if (ids[i] === active) {
+          continue;
+        }
+        try {
           await this.vault.remove(ids[i]);
+        } catch (error) {
+          failure = failure || (error as BusinessError).code;
         }
       }
-      this.orphaned = (await this.vault.inventory()).some((id: string): boolean => id !== this.connectionId);
-      if (this.orphaned) {
-        throw new Error('Cleanup pending');
+      phase = '复查';
+      const remaining = await this.vault.inventory();
+      if (active !== this.connectionId || this.disposed) {
+        return;
       }
-      this.vaultNotice = '';
-    } catch {
+      this.orphaned = remaining.some((id: string): boolean => id !== active);
+      if (this.orphaned) {
+        this.vaultNotice = this.cleanupError('删除', failure);
+      } else if (active && !remaining.includes(active)) {
+        this.configured = false;
+        this.vaultNotice = connectionError(24000002);
+      } else {
+        this.vaultNotice = '';
+      }
+    } catch (error) {
       this.orphaned = true;
-      this.vaultNotice = '尚未清除旧凭据。请解锁后重试。';
+      this.vaultNotice = this.cleanupError(phase, (error as BusinessError).code);
     } finally {
       this.vaultBusy = false;
     }
+  }
+
+  private cleanupError(phase: string, code: number): string {
+    if (code === 24000005) {
+      return '旧凭据暂时无法访问，请确认已设置锁屏密码并解锁后重试。';
+    }
+    const detail = Number.isInteger(code) && code > 0 ? '（' + code + '）' : '';
+    return '旧凭据' + phase + '未完成' + detail + '，请稍后重试。';
   }
 
   private confirmClear(): void {
