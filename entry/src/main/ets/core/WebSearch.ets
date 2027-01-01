@@ -456,7 +456,8 @@ export function displaySpans(text: string, info: SearchInfo | undefined, files: 
     searchSpans(part, cut).forEach((span: SearchSpan) => { spans.push(span); });
   };
   files.forEach((f: FileCitation, i: number) => {
-    if (f.start < cursor || f.end > text.length || !/^\[F[1-9]\d{0,5}\]$/.test(text.slice(f.start, f.end))) { return; }
+    if (f.start < cursor || f.end > text.length || !(f.id.startsWith('calc:') ?
+      text.slice(f.start, f.end) === '[' + f.id.slice(5) + ']' : /^\[F[1-9]\d{0,5}\]$/.test(text.slice(f.start, f.end)))) { return; }
     range(f.start);
     spans.push(new SearchSpan(' 〔' + f.label + '〕 ', -2 - i));
     cursor = f.end;

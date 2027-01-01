@@ -625,11 +625,14 @@ test('stop or premature EOF during final streaming keeps partial answer out of c
 test('authorized cross-chat context resolves an unnamed company without sharing holdings with search',async ctx=>{
   const {x,p,send}=await autoSession(ctx);
   await p.toggleMemory(true,true,true);
-  await deliver(await send('我最近在研究宁德时代，持仓成本是123元。'),successful('从财报开始。'));
+  await deliver(await send('我的持仓成本是123元。'),successful('已理解。'));
+  assert.equal(p.database.first('SELECT count(*) FROM episodes'),'0');
+  p.newChat();
+  await deliver(await send('我最近在研究宁德时代。'),successful('从财报开始。'));
   p.newChat();
   const main=await send('上次聊过的那家公司最近有新公告吗？');
   assert.equal(main.payload.tools[0].name,'search_web');
-  assert.doesNotMatch(main.payload.input[0].content,/宁德时代/);
+  assert.doesNotMatch(JSON.stringify(main.payload.input),/123元|持仓成本/);
   await deliver(main,JSON.stringify({output:[{type:'function_call',name:'search_history',call_id:'old',
     arguments:JSON.stringify({query:'股票 公司',limit:3})}]}));
   assert.match(x.requests.at(-1).payload.input.at(-1).output,/宁德时代/);

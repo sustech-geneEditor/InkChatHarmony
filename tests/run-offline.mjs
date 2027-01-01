@@ -12,7 +12,7 @@ const suites = [
     'tests/connection.test.mjs','tests/search.test.mjs','tests/v2.test.mjs','tests/agent-memory.test.mjs','tests/formula.test.mjs','tests/tasks.test.mjs','tests/pet.test.mjs',
     'tests/rails.test.mjs','tests/squid.test.mjs','tests/files.test.mjs','tests/file-agent.test.mjs',
     'tests/document-jobs.test.mjs','tests/media.test.mjs','tests/redesign.test.mjs','tests/office.test.mjs',
-    'tests/time-context.test.mjs', ...device],
+    'tests/finance.test.mjs','tests/time-context.test.mjs', ...device],
   ['tests/experiment.mjs'],
   ['tests/validation.mjs'],
   ['tests/topics-experiment.mjs'],

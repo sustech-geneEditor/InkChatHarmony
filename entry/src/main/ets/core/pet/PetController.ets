@@ -3,7 +3,7 @@ import { PetPreferences, cleanPreferences } from './PetPreferences';
 
 import { PetRail, onRail, snapRail } from './PetRail';
 import { PetBehavior, SQUID_CALM, SQUID_TOUCH, SQUID_TRAVEL } from './PetBehavior';
-import { PetTimeline, STORIES, motionFrame, FILE_ACTIONS } from './PetTimeline';
+import { PetTimeline, STORIES, motionFrame, FINANCE_IDS, FILE_ACTIONS } from './PetTimeline';
 
 const CALM = ['blink','tilt','stare','wave','scratch','lie','bubbles','stretch','yawn','clash','curious','shy','dance','peek'];
 const MOBILE = ['walk','run','hop','spin','climb','sneak','hide','dance','walk','hop'];
@@ -43,6 +43,12 @@ export class PetController {
   private personalUntil: number = 0;
   private dizzyUntil: number = 0;
   private compressUntil: number = 0;
+  private financeUntil: number = 0;
+  private nextFinanceEgg: number = 0;
+  private financeEggUntil: number = 0;
+  private eggId: number = 21;
+  private lastFinance: string = '';
+  private financeStart: number = 0;
   private lastEgg: number = -1;
   private hour: number = 12;
   private charging: boolean = false;
@@ -193,7 +199,7 @@ export class PetController {
     this.railMoving = false;
     if (!this.docked() || !this.settings.rail || !this.settings.roam || this.body.held || this.down ||
       this.scrolling || now < this.personalUntil || this.low || this.resting() ||
-      (this.settings.species === 'squid' && this.action === 'web') || FILE_ACTIONS.includes(this.action) ||
+      (this.investor(now) && !!this.stage) || (this.settings.species === 'squid' && this.action === 'web') || FILE_ACTIONS.includes(this.action) ||
       ['topSlip','topLook','topStartle','topHeart'].includes(this.action)) {
       this.rail.stop();
       return;
@@ -310,6 +316,15 @@ export class PetController {
       return;
     }
     const squid = this.settings.species === 'squid';
+    const finance = this.financeAction(stage);
+    if (kind === 'stage' && finance && squid && this.settings.financeMode !== 'daily') {
+      this.financeUntil = now + 25000;
+      if (stage !== 'calcDone' || !this.lastFinance || now - this.financeStart > 1000) {
+        this.lastFinance = finance;
+        this.financeStart = now;
+      }
+    }
+    if (['stop','cut','failed','expired','network','timeout'].includes(kind)) { this.lastFinance = ''; }
     if ((kind === 'fileDone' || kind === 'fileFail') && current) {
       this.react(kind, now, 1250);
     } else if (kind === 'queued' && current && squid) {
@@ -357,6 +372,73 @@ export class PetController {
   private requestStory(action: string, now: number): void {
     this.pendingStory = action;
     this.storyUntil = now + 3000;
+  }
+
+  private investor(now: number): boolean {
+    return this.settings.species === 'squid' && (this.settings.financeMode === 'investor' ||
+      (this.settings.financeMode === 'auto' && now < this.financeUntil && this.settings.work));
+  }
+
+  private financeAction(stage: string): string {
+    switch (stage) {
+      case 'annual': return 'finance_07';
+      case 'abacus': return 'finance_06';
+      case 'formulaCalc': return 'finance_10';
+      case 'market': return 'finance_13';
+      case 'accounting': return 'finance_12';
+      case 'dcf': return 'finance_11';
+      case 'dca': return 'finance_17';
+      case 'portfolio': return 'finance_16';
+      case 'risk': return 'finance_18';
+      case 'backtest': return 'finance_19';
+      case 'compare': return 'finance_14';
+      case 'review': return 'finance_15';
+      case 'calcDone': return 'finance_20';
+      case 'calcMissing': return 'finance_24';
+      default: return '';
+    }
+  }
+
+  // This layer only changes the sprite, retaining the normal physics and gesture state.
+  investorLook(now: number): string {
+    if (!this.investor(now) || this.mail || this.recent || this.body.hiddenEdge) { return ''; }
+    if (this.body.held) { return this.dragMoved ? 'finance_41' : 'finance_40'; }
+    if (this.down) { return this.stroke ? 'finance_42' : 'finance_35'; }
+    if (now < this.personalUntil) {
+      if (this.personal === 'heart') { return 'finance_42'; }
+      return FINANCE_IDS[34 + Math.min(4, Math.max(0, this.taps - 1))];
+    }
+    if (this.action === 'land' || this.action === 'bounce') { return 'finance_43'; }
+    if (!this.body.grounded) { return ''; }
+    if (this.lastFinance && now - this.financeStart < 1450) { return this.lastFinance; }
+    if (this.stage && this.settings.work) {
+      const current = this.financeAction(this.stage);
+      if (current) { return current; }
+      if (this.stage === 'write') { return this.docked() ? 'finance_46' : 'finance_05'; }
+      if (this.stage === 'web') { return this.docked() ? 'finance_45' : 'finance_08'; }
+      if (this.stage === 'think') { return 'finance_09'; }
+      if (['document','paging'].includes(this.stage)) { return 'finance_48'; }
+      return '';
+    }
+    if (this.action === 'celebrate') { return 'finance_20'; }
+    if (this.action === 'hello') { return 'finance_04'; }
+    if (this.railMoving || TRANSIT.includes(this.action)) { return this.docked() ? 'finance_44' : 'finance_30'; }
+    if (this.resting()) { return 'finance_23'; }
+    if (this.settings.financeEggs && !this.low && !this.reading && !this.scrolling && !this.stage) {
+      if (!this.nextFinanceEgg) { this.nextFinanceEgg = now + 15000; }
+      if (now >= this.nextFinanceEgg) {
+        this.eggId = 21 + (this.eggId - 20 + Math.floor(this.random() * 13)) % 14;
+        this.financeEggUntil = now + 4000;
+        this.nextFinanceEgg = now + 60000 + this.random() * 40000;
+      }
+      if (now < this.financeEggUntil) { return FINANCE_IDS[this.eggId - 1]; }
+    }
+    if (this.docked()) { return this.settings.position > 0.9 ? 'finance_47' : 'finance_02'; }
+    return this.low ? 'finance_03' : 'finance_01';
+  }
+
+  investorFrame(now: number): number {
+    return Math.floor(Math.max(0, now - Math.max(this.since, this.financeStart)) / (this.low ? 200 : 100)) % 40;
   }
 
   private working(now: number): string {

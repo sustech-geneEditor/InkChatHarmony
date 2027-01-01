@@ -59,6 +59,7 @@ export class ToolCallReader {
   private chatName: string = '';
   private chatArgs: string = '';
   private chatDone: boolean = false;
+  limit: number = 8192;
   invalid: boolean = false;
   pending: boolean = false;
   call?: AgentItem;
@@ -67,8 +68,8 @@ export class ToolCallReader {
   private collect(index: number, id: string, value: string, seal: boolean): void {
     this.pending = true;
     const p = this.parts.get(index) ?? new FunctionParts();
-    if (typeof value !== 'string' || (id && p.id && p.id !== id) || value.length > 8192 ||
-      (!seal && (p.sealed || p.args.length + value.length > 8192)) ||
+    if (typeof value !== 'string' || (id && p.id && p.id !== id) || value.length > this.limit ||
+      (!seal && (p.sealed || p.args.length + value.length > this.limit)) ||
       (seal && (p.sealed ? value !== p.args : !value.startsWith(p.args)))) {
       this.invalid = true;
       return;
@@ -126,7 +127,7 @@ export class ToolCallReader {
       this.chatId = part.id || this.chatId;
       this.chatName = part.function?.name || this.chatName;
       this.chatArgs += part.function?.arguments ?? '';
-      if (this.chatArgs.length > 8192) { this.invalid = true; return; }
+      if (this.chatArgs.length > this.limit) { this.invalid = true; return; }
     }
     if (choice.finish_reason === 'tool_calls') {
       if (!this.pending || !this.chatId || !this.chatName) { this.invalid = true; return; }

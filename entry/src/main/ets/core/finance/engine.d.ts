@@ -1,0 +1,9 @@
+export function route(text:string):string;
+export function lookup(selected:string,online:boolean):string;
+export function argumentsFor(raw:string):string;
+export function sourceLinks(input:string):string[];
+export function evaluate(name:string,input:string,ref:string,lines:string,responses:string[],priceRefs:string[],now:number):string;
+export function edited(name:string,input:string):string;
+export function readable(raw:string):string;
+export function revisedDCF(input:string,r:number,g:number):string;
+export function institutions(packets:string[],now:number):string;

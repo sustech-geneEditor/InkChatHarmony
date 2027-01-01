@@ -1,3 +1,4 @@
+import type { CalculationCardData } from '../finance/CalculationSession';
 import { DocumentJobs } from '../files/ReadingJob';
 import { AttachmentStore, sameRefs } from '../files/AttachmentStore';
 import { messageTitle, cloneRefs } from '../files/FileTypes';
@@ -100,6 +101,11 @@ export class TaskJournal {
     this.assertOwner(item);
     this.db.run("UPDATE chat_tasks SET fragment=? WHERE id=? AND space=? AND state='running'",
       [task.partial, item.id, item.space]);
+    const calc = task.runner?.calc;
+    if (calc?.research.active && !task.files) {
+      this.db.run('INSERT OR REPLACE INTO financial_jobs VALUES(?,?,?,?,?,?,?)',
+        [item.id, item.space, item.thread, task.question, task.stage, item.config.model, JSON.stringify(calc.cards)]);
+    }
     task.checkpoint = Date.now();
   }
 
@@ -119,6 +125,7 @@ export class TaskJournal {
         db.append(scopedThread(item.thread, item.config.base, task.turns), false);
       }
       if (task.job) { this.jobs.finish(task.job); }
+      db.run('DELETE FROM financial_jobs WHERE task=? AND space=?', [item.id, item.space]);
       db.run("UPDATE chat_tasks SET state=?,answer=?,fragment='' WHERE id=? AND space=?",
         [status, pos, item.id, item.space]);
       this.state(c);
@@ -170,8 +177,11 @@ export class TaskJournal {
       db.write(() => {
         const turns = db.readTurns(row[1]);
         let answerPos = -1;
-        if (row[3] && turns.length === pos + 1 && turns[pos]?.role === 'user') {
-          const answer = new Turn('assistant', row[3]);
+        const saved = db.first('SELECT body FROM financial_jobs WHERE task=? AND space=? AND thread=?', [row[0], db.space, row[1]]);
+        const cards: CalculationCardData[] = saved ? JSON.parse(saved) as CalculationCardData[] : [];
+        if ((row[3] || cards.length) && turns.length === pos + 1 && turns[pos]?.role === 'user') {
+          const answer = new Turn('assistant', row[3] || '研究中断，已保留完成的计算。上次请求结果未知。');
+          if (cards.length) { answer.calculations = cards; }
           answer.successful = false;
           answer.mode = 'private';
           answer.at = Date.now();
@@ -180,6 +190,7 @@ export class TaskJournal {
           answerPos = pos + 1;
           db.append(scopedThread(row[1], row[4], turns), false);
         }
+        db.run('DELETE FROM financial_jobs WHERE task=? AND space=?', [row[0], db.space]);
         db.run("UPDATE chat_tasks SET state='unknown',fragment='',answer=? WHERE id=? AND space=?",
           [answerPos, row[0], db.space]);
       });

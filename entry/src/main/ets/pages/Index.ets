@@ -21,6 +21,10 @@ import { CredentialStore, SessionMatch, validSecret, connectionError } from '../
 import { SearchInfo, SourceLink, publicHost } from '../core/WebSearch';
 import { FormulaReply } from './FormulaReply';
 import { hasFormula } from '../core/Formula';
+import { CalculationCard } from './CalculationCard';
+import { CalculationCardData } from '../core/finance/CalculationSession';
+import { readable } from '../core/finance/engine.js';
+import { formulaPieces, FormulaPiece } from '../core/Formula';
 import { SearchReply, SourcePanel } from './SearchReply';
 import { Archive, loadArchive, saveArchive } from '../core/Archive';
 import { Settings, Thread, Turn, endpoint, normalizeBase, usesHighReasoning } from '../core/Chat';
@@ -139,6 +143,8 @@ struct Index {
   @State private unreadCount: number = 0;
   @State private queue: QueueMessage[] = [];
   @State private pausedQueue: string = '';
+  @State private researching: boolean = false;
+  @State private researchHeld: boolean = false;
   @State private unknown: number = -1;
   @State private queueError: string = '';
   @State private editingId: string = '';
@@ -627,6 +633,8 @@ struct Index {
         } else { this.bookTitle = '汇总 ' + job.plan.files.length + ' 份文档'; }
       }
     }
+    this.researching = !!task?.runner?.calc.research.active && !task?.consent;
+    this.researchHeld = !!task?.runner?.researchPaused;
     this.bookPaused = !!state.job;
     this.bookWaiting = !!state.job?.ready;
     this.bookPausing = !!task?.job?.pause;
@@ -1415,6 +1423,73 @@ struct Index {
   private showSources(info: SearchInfo): void {
     this.sourceList = info;
     this.openPanel('sources');
+  }
+
+  private financeLinks(turn: Turn): FileCitation[] {
+    const links = (turn.fileCitations ?? []).slice();
+    const cards = turn.calculations;
+    if (!cards?.length) { return links; }
+    let at = 0;
+    formulaPieces(turn.content).forEach((piece: FormulaPiece) => {
+      if (piece.kind === 'text') {
+        const pattern = /\[([CM][1-9]\d?)\](?!\()/g;
+        let match = pattern.exec(piece.text);
+        while (match && links.length < 128) {
+          const id = match[1];
+          const card = cards.find((c: CalculationCardData): boolean => c.id === id);
+          if (card) {
+            const ref = new FileCitation();
+            ref.id = 'calc:' + id;
+            ref.start = at + match.index;
+            ref.end = ref.start + match[0].length;
+            ref.label = id + ' ' + card.title;
+            links.push(ref);
+          }
+          match = pattern.exec(piece.text);
+        }
+      }
+      at += (piece.raw || piece.text).length;
+    });
+    return links.sort((a: FileCitation, b: FileCitation): number => a.start - b.start);
+  }
+
+  private visitEvidence(turn: Turn, point: FileCitation): void {
+    if (!point.id.startsWith('calc:')) { this.openFileCitation(point); return; }
+    const card = turn.calculations?.find((v: CalculationCardData): boolean => 'calc:' + v.id === point.id);
+    if (!card) { return; }
+    this.getUIContext().showAlertDialog({ title: card.title + ' · ' + card.id, message: card.formula + '\n' +
+      card.basis + '\n' + readable(card.summary).slice(0, 650) + '\n' + readable(card.input).slice(0, 350),
+      confirm: { value: '关闭', action: () => {} } });
+  }
+
+  private keepCalculation(turn: Turn, index: number, data: CalculationCardData): void {
+    if (this.turns[index] !== turn || !turn.calculations || this.tasks.state(this.current).active) {
+      this.notice = '请在原对话空闲时重算。';
+      return;
+    }
+    if (turn.calculations.length >= 24) { this.notice = '本条记录已满，可以在聊天中继续计算。'; return; }
+    data.id = 'C' + (turn.calculations.filter((c: CalculationCardData): boolean => c.id.startsWith('C')).length + 1);
+    const old = turn.calculations;
+    turn.calculations = old.concat([data]);
+    try {
+      if (this.database && !this.temporary) {
+        const db = this.database;
+        const mid = this.current + '/' + index;
+        db.write(() => {
+          const raw = db.first('SELECT m.body FROM messages m JOIN conversations c ON c.id=m.thread WHERE c.space=? AND m.mid=?',
+            [db.space, mid]);
+          const saved = JSON.parse(raw) as Turn;
+          if (saved.content !== turn.content || saved.calculations?.length !== old.length) { throw new Error('版本已变化'); }
+          saved.calculations = turn.calculations;
+          db.recordCalculation(this.current, index, data);
+          db.run('UPDATE messages SET body=? WHERE mid=?', [JSON.stringify(saved), mid]);
+        });
+      } else { this.tasks.state(this.current).volatileTurns = this.turns.slice(); }
+      this.turns = this.turns.slice();
+    } catch {
+      turn.calculations = old;
+      this.notice = '重算结果未能保存，原记录已保留。';
+    }
   }
 
   private openSource(source: SourceLink): void {
@@ -2666,6 +2741,9 @@ struct Index {
     q.config = new Settings(this.config.base, this.config.model, this.config.responses, this.config.stream);
     q.config.autoWeb = this.config.autoWeb;
     q.web = webCapable && !approved;
+    q.market = this.config.autoWeb !== false && !approved && this.ordinaryOnce !== message &&
+      (!this.temporary || permission === 'explicit') && cmd.action === 'chat' &&
+      webPermission(message.replace(/我的持仓|持仓成本|持仓均价|我的成本|我的资产|我的交易记录/g, '证券')) !== 'blocked';
     q.memory = memoryAllowed;
     q.history = memoryAllowed && this.scope.history;
     q.automatic = memoryAllowed && this.scope.automatic && !skipSave(message);
@@ -2742,7 +2820,11 @@ struct Index {
   private resolveUnknown(retry: boolean): void {
     try {
       if (retry && this.turns[this.unknown]?.role === 'user') {
-        this.onDraft(this.turns[this.unknown].content);
+        const cards = this.turns[this.unknown + 1]?.calculations;
+        const saved = cards?.filter((v: CalculationCardData): boolean => /^(value_dcf|value_comparables|analyze_dividend)$/.test(v.name) && !!v.input);
+        const snapshot = saved?.length ? saved[saved.length - 1] : undefined;
+        this.onDraft(this.turns[this.unknown].content + (snapshot ? '\n继续独立估值，沿用上次已完成的本机假设（需重新核对时效及来源）：' +
+          snapshot.name + ' ' + snapshot.input : ''));
         const files = this.turns[this.unknown].files;
         if (files?.length && !this.fileCards.length) { this.tasks.draftFiles(this.current, files); }
       }
@@ -2870,10 +2952,10 @@ struct Index {
                     .backgroundColor($r('app.color.surface')).fontColor($r('app.color.source'))
                     .onClick(() => this.explore('refs', '', turn))
                 }
-                if (turn.search || turn.fileCitations?.length) {
+                if (turn.search || turn.fileCitations?.length || turn.calculations?.length) {
                   SearchReply({
-                    content: turn.content, info: turn.search ?? new SearchInfo(), web: !!turn.search, files: turn.fileCitations ?? [],
-                    onFile: (point: FileCitation) => this.openFileCitation(point),
+                    content: turn.content, info: turn.search ?? new SearchInfo(), web: !!turn.search, files: this.financeLinks(turn),
+                    onFile: (point: FileCitation) => this.visitEvidence(turn, point),
                     onVisit: (item: SourceLink) => this.openSource(item),
                     onList: (info: SearchInfo) => this.showSources(info)
                   })
@@ -2881,6 +2963,12 @@ struct Index {
                   FormulaReply({ content: turn.content })
                 } else {
                   this.Reply(turn.content)
+                }
+                if (turn.calculations?.length) {
+                  ForEach(turn.calculations, (card: CalculationCardData) => {
+                    CalculationCard({ card: card, onLink: (link: SourceLink) => this.openSource(link),
+                      onSave: (data: CalculationCardData) => this.keepCalculation(turn, index, data) })
+                  }, (card: CalculationCardData): string => card.id)
                 }
                 if (this.fileNote(index)) {
                   Button('预览并确认要记住的内容').fontSize(13).height(36)
@@ -2893,10 +2981,19 @@ struct Index {
               }
             }
           }
-        }, (turn: Turn, i: number): string => this.current + i.toString() + turn.role + turn.content.slice(0, 12))
+        }, (turn: Turn, i: number): string => this.current + i.toString() + turn.role + turn.content.slice(0, 12) + '/' + (turn.calculations?.length ?? 0))
         if (this.writing) {
           ListItem() {
             Column({ space: 6 }) {
+              if (this.researching) {
+                Row({ space: 8 }) {
+                  Text(this.researchHeld ? '研究已暂停 · 等待继续' : '独立研究 · 多次模型请求可能计费')
+                    .fontSize(12).layoutWeight(1).fontColor($r('app.color.secondary'))
+                  Button(this.researchHeld ? '继续研究' : '暂停研究').height(32).fontSize(13)
+                    .fontColor($r('app.color.source')).backgroundColor($r('app.color.surface'))
+                    .onClick(() => this.tasks.toggleResearch(this.current))
+                }.width('100%')
+              }
               if (this.memoryProgress) {
                 Text(this.memoryProgress).fontSize(13).fontColor($r('app.color.secondary'))
               } else if (this.searchProgress) {

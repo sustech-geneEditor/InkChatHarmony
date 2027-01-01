@@ -586,3 +586,40 @@ for(const species of ['squid','crab']) {
     });
   }
 }
+
+const newArt=readFileSync(new URL('../entry/src/main/resources/rawfile/mozi_finance.bin',import.meta.url));
+const financeAtlas=new SquidAtlas(newArt);
+renderer.loadFinance(newArt);
+for(const [i,id] of app.FINANCE_IDS.entries()){
+ test('investor '+id+' • '+app.FINANCE_NAMES[i]+' • all four positions',()=>{
+  assert.equal(motionLength('squid',id),40);
+  for(const pos of ['floor','left','right','top']){
+   const key=id+'_'+pos;
+   assert.equal(financeAtlas.clips.get(key).length,40);
+   const coords=new Set();
+   for(let j=0;j<40;j++){
+    const image=renderer.render(previewLook('squid',id,j,pos));
+    assert.equal(image.size,84);
+    assert.deepEqual(image.cells,financeAtlas.frame(key,j));
+    assert(image.cells.some(Boolean));
+    coords.add(financeAtlas.clips.get(key)[j]);
+    if(pos==='left'||pos==='right'){
+     const band=pos==='left'?0:83;
+     assert(image.cells.some((v,i)=>v&&Math.abs(i%84-band)<4),key+' '+j);
+    }
+    if(pos==='top') assert(image.cells.slice(0,84*4).some(Boolean),key+' '+j);
+   }
+   assert(coords.size>=2,key);
+  }
+ })
+}
+for(const [stage,id] of Object.entries({annual:7,market:13,formulaCalc:10,abacus:6,dca:17,review:15,backtest:19,risk:18,dcf:11,compare:14,portfolio:16,accounting:12,calcDone:20,calcMissing:24})){
+ test('3.4 status '+stage+' artist and opt-out',()=>{
+  const a=pet();
+  a.signal('stage',true,stage,1,0,3500);a.tick(3600);
+  assert.equal(liveLook(a,3600).action,app.FINANCE_IDS[id-1])
+  a.settings.financeMode='daily';assert(!liveLook(a,3600).action.startsWith('finance_'))
+  a.settings.financeMode='investor';a.signal('done',false,'',0,1,3700);a.tick(3800)
+  assert(renderer.render(liveLook(a,3800)).letter)
+ })
+}

@@ -1,6 +1,6 @@
 import { PetPreferences } from '../core/pet/PetPreferences';
 import { NotificationOptions } from '../core/tasks/NotificationManager';
-import { galleryIds, galleryNames, STORIES, FILE_ACTIONS } from '../core/pet/PetTimeline';
+import { galleryIds, galleryNames, STORIES, FINANCE_IDS, FINANCE_NAMES, FILE_ACTIONS } from '../core/pet/PetTimeline';
 import { PetPreview } from './PetLayer';
 
 const WEB_DOCKS: string[] = ['floor', 'left', 'right', 'top'];
@@ -13,6 +13,7 @@ export struct PetSettings {
   @Prop visible: boolean = true;
   @Prop allowed: boolean = false;
   @Prop warning: string = '';
+  @State private financePage: boolean = false;
   @State private preview: number = 0;
   @State private webIndex: number = 0;
   @State private reset: boolean = false;
@@ -24,22 +25,24 @@ export struct PetSettings {
   private choose(species: string): void {
     if (this.prefs.species === species) return;
     this.preview = 0;
+    this.financePage = false;
     this.prefs.species = species;
   }
 
   private count(): number {
-    return galleryIds(this.prefs.species).length;
+    return this.financePage ? FINANCE_IDS.length : galleryIds(this.prefs.species).length;
   }
 
   private webActive(): boolean {
-    return this.prefs.species === 'squid' && galleryIds('squid')[this.preview] === 'web';
+    return !this.financePage && this.prefs.species === 'squid' && galleryIds('squid')[this.preview] === 'web';
   }
 
   private fileActive(): boolean {
-    return FILE_ACTIONS.includes(galleryIds(this.prefs.species)[this.preview]);
+    return this.financePage || FILE_ACTIONS.includes(galleryIds(this.prefs.species)[this.preview]);
   }
 
   private previewFiles(): void {
+    this.financePage = false;
     const ids = galleryIds(this.prefs.species);
     const index = FILE_ACTIONS.indexOf(ids[this.preview]);
     if (index < 0) { this.webIndex = Math.max(0, WEB_DOCKS.indexOf(this.prefs.dock)); }
@@ -47,6 +50,7 @@ export struct PetSettings {
   }
 
   private previewWeb(): void {
+    this.financePage = false;
     this.webIndex = this.webActive() ? (this.webIndex + 1) % WEB_DOCKS.length :
       Math.max(0, WEB_DOCKS.indexOf(this.prefs.dock));
     this.preview = galleryIds('squid').indexOf('web');
@@ -118,13 +122,27 @@ export struct PetSettings {
             this.SpeciesCard('crab', '像素螃蟹', '#EE603C')
           }.width('100%')
           Column({ space: 8 }) {
+            if (this.prefs.species === 'squid') {
+              Row({ space: 6 }) {
+                ForEach(['日常动作','投资研究 · 48'], (label: string, i: number) => {
+                  Button(label).fontSize(13).height(36).layoutWeight(1)
+                    .backgroundColor(this.financePage === (i === 1) ? '#7960BA' : $r('app.color.launch_background'))
+                    .fontColor(this.financePage === (i === 1) ? Color.White : $r('app.color.ink'))
+                    .onClick(() => {
+                      this.financePage = i === 1;
+                      this.preview = 0;
+                      this.webIndex = Math.max(0, WEB_DOCKS.indexOf(this.prefs.dock));
+                    })
+                })
+              }.width('100%')
+            }
             Row() {
               Button('‹').padding(0).width(44).height(44).fontSize(28).accessibilityText('上一个动作')
                 .backgroundColor($r('app.color.launch_background')).fontColor($r('app.color.ink'))
                 .onClick(() => { this.preview = (this.preview + this.count() - 1) % this.count(); })
               Column() {
                 if (this.visible) {
-                  PetPreview({ species: this.prefs.species, action: galleryIds(this.prefs.species)[this.preview] ?? 'idle',
+                  PetPreview({ species: this.prefs.species, action: this.financePage ? FINANCE_IDS[this.preview] : (galleryIds(this.prefs.species)[this.preview] ?? 'idle'),
                     petSize: this.prefs.size, dock: WEB_DOCKS[this.webIndex] })
                 }
               }.height(102).layoutWeight(1).justifyContent(FlexAlign.Center)
@@ -132,7 +150,7 @@ export struct PetSettings {
                 .backgroundColor($r('app.color.launch_background')).fontColor($r('app.color.ink'))
                 .onClick(() => { this.preview = (this.preview + 1) % this.count(); })
             }.width('100%')
-            Text((this.prefs.name || '墨仔') + '  ·  ' + (galleryNames(this.prefs.species)[this.preview] ?? '')).fontSize(17).fontColor($r('app.color.ink'))
+            Text((this.prefs.name || '墨仔') + '  ·  ' + (this.financePage ? FINANCE_NAMES[this.preview] : (galleryNames(this.prefs.species)[this.preview] ?? ''))).fontSize(17).fontColor($r('app.color.ink'))
             Text('动作预览  ' + (this.preview + 1) + ' / ' + this.count() +
               (this.webActive() || this.fileActive() ? '  ·  ' + WEB_DOCK_LABELS[this.webIndex] : ''))
               .fontSize(12).fontColor($r('app.color.secondary'))
@@ -140,6 +158,7 @@ export struct PetSettings {
               .selectedColor(this.prefs.species === 'squid' ? '#9D78E1' : '#EE603C')
               .blockColor(this.prefs.species === 'squid' ? '#9D78E1' : '#EE603C')
               .onChange((value: number) => { this.preview = Math.round(value); })
+            if (!this.financePage) {
             Row({ space: 10 }) {
               Button('附件动作').fontSize(13).height(34).padding(0).layoutWeight(1)
                 .fontColor($r('app.color.source')).backgroundColor($r('app.color.launch_background'))
@@ -159,6 +178,7 @@ export struct PetSettings {
                   })
               }
             }.width('100%')
+            }
             if (this.fileActive()) {
               Button('换个位置 · ' + WEB_DOCK_LABELS[this.webIndex]).fontSize(13).height(36)
                 .fontColor($r('app.color.source')).backgroundColor(Color.Transparent)
@@ -188,6 +208,18 @@ export struct PetSettings {
             this.SwitchRow('沿边框爬行', this.prefs.rail, (v: boolean) => { this.prefs.rail = v; })
             this.SwitchRow('松手后自然下落', this.prefs.gravity, (v: boolean) => { this.prefs.gravity = v; })
             this.SwitchRow('自主跳跃与回弹', this.prefs.physics, (v: boolean) => { this.prefs.physics = v; })
+            if (this.prefs.species === 'squid') {
+              this.GroupTitle('投资研究装扮')
+              Row({ space: 6 }) {
+                ForEach(['自动换装','日常装','小股神'], (label: string, i: number) => {
+                  Button(label).fontSize(14).height(38).layoutWeight(1)
+                    .backgroundColor(this.prefs.financeMode === ['auto','daily','investor'][i] ? '#7960BA' : $r('app.color.surface'))
+                    .fontColor(this.prefs.financeMode === ['auto','daily','investor'][i] ? Color.White : $r('app.color.ink'))
+                    .onClick(() => { this.prefs.financeMode = ['auto','daily','investor'][i]; })
+                })
+              }.width('100%')
+              this.SwitchRow('投资研究彩蛋', this.prefs.financeEggs, (v: boolean) => { this.prefs.financeEggs = v; })
+            }
             this.SwitchRow('AI 工作联动', this.prefs.work, (v: boolean) => { this.prefs.work = v; })
             this.SwitchRow('新回复信封', this.prefs.envelope, (v: boolean) => { this.prefs.envelope = v; })
             this.SwitchRow('智能避让', this.prefs.avoid, (v: boolean) => { this.prefs.avoid = v; })

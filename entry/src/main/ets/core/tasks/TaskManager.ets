@@ -29,7 +29,7 @@ import { BackgroundManager } from './BackgroundManager';
 import { NotificationManager } from './NotificationManager';
 import { TaskJournal } from './TaskJournal';
 import { TaskEvent, TaskEvents, redactReply, ChatTask, MemoryPrompt, QueueMessage, ReplyLink, ReplyMemory, ConversationState,
-  MAX_RUNNING, TEMPORARY_ID, canStoreText, SearchConsent } from './TaskTypes';
+  taskLabel, MAX_RUNNING, TEMPORARY_ID, canStoreText, SearchConsent } from './TaskTypes';
 
 // Ability lifetime. Only this object admits a new turn or a continuation to the network.
 export class TaskManager {
@@ -630,7 +630,11 @@ export class TaskManager {
           return;
         }
       }
-      if (++task.http > (task.files ? 16 : 8) || Date.now() - task.started >= 180000 ||
+      const calc = task.runner?.calc;
+      const deep = calc?.research.active;
+      if (kind === 'market') { task.marketCalls++; }
+      if (++task.http > (deep ? 42 : task.files || calc?.enabled ? 16 : 8) || Date.now() - task.started >= 180000 ||
+        (kind === 'market' && (!calc?.online || this.config.autoWeb === false || task.marketCalls > 24)) ||
         (kind === 'web' && (!task.item.web || this.config.autoWeb === false || this.webPaused))) {
         this.finish(task, task.partial, '本轮已达请求上限或授权已更改。', false);
         return;
@@ -663,6 +667,11 @@ export class TaskManager {
       item.memory = item.memory && !temporary && this.memory.enabled() && !skipMemory(item.text);
       item.web = item.web && this.config.autoWeb !== false && !this.webPaused && webPermission(item.text) !== 'blocked';
       item.agent = item.agent && item.memory && !this.memoryPaused;
+      if (/持仓|仓位|交易流水|对账单|我的资产|我的成本|买入成本/.test(item.text)) {
+        item.automatic = false;
+        item.agent = false;
+        item.suggest = false;
+      }
       task.scope = this.memory.snapshot();
       item.automatic = item.memory && item.automatic && task.scope.automatic && !skipSave(item.text);
       task.scope.automatic = item.automatic;
@@ -942,6 +951,22 @@ export class TaskManager {
       this.finish(task, text, issue, refused);
     });
     task.runner = runner;
+    runner.allowCalculation = !this.capabilities.localOnly(item.config);
+    runner.allowMarket = this.config.autoWeb !== false && (item.market ?? item.web) && !task.job;
+    runner.calc.status = (stage: string) => {
+      if (!this.live(task)) { return; }
+      if (runner.researchPaused) { stage = 'researchPaused'; }
+      task.memoryStatus = taskLabel(stage) + (runner.calc.research.active ? ' · 分阶段研究可能产生多次请求费用' : '…');
+      this.stage(task, stage);
+      if (runner.calc.research.active) { this.checkpointTask(task); }
+      this.events.emit('progress', item.thread);
+    };
+    runner.researchPhase = () => {
+      if (!this.live(task)) { return; }
+      clearTimeout(task.deadline);
+      task.started = Date.now();
+      task.deadline = setTimeout(() => { if (this.live(task)) { this.stop(item.thread, 'timeout'); } }, 180000);
+    };
     runner.authorize = (kind: string, send: (value: string) => void) => {
       this.resumeCall(task, kind, send);
     };
@@ -1014,6 +1039,10 @@ export class TaskManager {
       }
       answer.mode = 'private';
     }
+    if (runner?.calc.cards.length) {
+      answer.calculations = runner.calc.cards.slice();
+      answer.mode = 'private';
+    }
     if (runner?.usedWeb()) {
       answer.search = runner.searchInfo(result, !success);
       if (answer.search?.interrupted) {
@@ -1024,7 +1053,7 @@ export class TaskManager {
   }
 
   private learn(task: ChatTask, c: ConversationState): void {
-    if (task.job || task.files || task.revoked || !task.item.memory || !this.memory.enabled() || c.id === TEMPORARY_ID) {
+    if (task.runner?.calc.cards.length || task.job || task.files || task.revoked || !task.item.memory || !this.memory.enabled() || c.id === TEMPORARY_ID) {
       return;
     }
     const badge = new ReplyMemory();
@@ -1090,7 +1119,7 @@ export class TaskManager {
       this.webPaused = true;
       notice += ' 工具请求被拒绝，已暂停自动搜索。保存连接设置可恢复。';
     }
-    if (!issue && !refused && task.item.web && !runner?.usedWeb() && !runner?.declinedSearch && webPermission(task.item.text) === 'explicit') {
+    if (!issue && !refused && task.item.web && !runner?.usedWeb() && !task.marketCalls && !runner?.declinedSearch && webPermission(task.item.text) === 'explicit') {
       notice = '模型未调用搜索工具，本次回答未经联网核实。';
     }
     return notice;
@@ -1112,7 +1141,9 @@ export class TaskManager {
     task.consent = undefined;
     pendingConsent?.resume(false);
     const cut = task.stopping === 'cut';
-    const result = cut ? task.partial : (text || (task.stopping ? task.partial : ''));
+    const savedWork = task.runner?.calc.research.active && task.runner.calc.cards.length && (issue || task.stopping) ?
+      '研究未完成，已保留本轮计算。' : '';
+    const result = cut ? task.partial : (text || (task.stopping ? task.partial : '') || savedWork);
     const ok = !task.stopping && !issue && !refused && !!result.trim();
     const answer = task.began && (result.trim() || cut) ? this.answer(task, result, ok) : undefined;
     const success = answer?.successful === true;
@@ -1215,6 +1246,25 @@ export class TaskManager {
       this.publishing--;
       this.releaseIfIdle();
     }
+  }
+
+  toggleResearch(id: string): void {
+    const task = this.states.get(id)?.active;
+    const runner = task?.runner;
+    if (!task || !runner || task.consent || !this.live(task) || !this.background.foreground || this.background.locked) { return; }
+    if (!runner.researchPaused) {
+      if (runner.pauseResearch()) {
+        task.researchPauseAt = Date.now();
+        clearTimeout(task.deadline);
+        this.checkpointTask(task);
+      }
+    } else {
+      task.started += Math.max(0, Date.now() - task.researchPauseAt);
+      task.deadline = setTimeout(() => { if (this.live(task)) { this.stop(id, 'timeout'); } },
+        Math.max(1, 180000 - (Date.now() - task.started)));
+      runner.resumeResearch();
+    }
+    this.events.emit('progress', id);
   }
 
   stop(id: string, reason: string = 'stop'): void {
@@ -1365,6 +1415,7 @@ export class TaskManager {
       updated.submittedAt = sent.at;
       updated.zone = sent.zone;
       updated.approvedHistory = undefined;
+      updated.market = q.market && webPermission(text) !== 'blocked';
       updated.web = q.web && webPermission(text) !== 'blocked' &&
         (id !== TEMPORARY_ID || webPermission(text) === 'explicit');
       updated.memory = q.memory && !skipMemory(text);
@@ -1444,7 +1495,7 @@ export class TaskManager {
     this.frozen = true;
     this.checkpoint();
     this.states.forEach((c: ConversationState) => {
-      if (c.active && !c.active.waiting && !c.active.consent) {
+      if (c.active && !c.active.waiting && !c.active.consent && !c.active.runner?.researchPaused) {
         this.stop(c.id, 'expired');
       }
     });
@@ -1460,7 +1511,7 @@ export class TaskManager {
     this.reading = false;
     this.persistPet();
     this.background.enterBackground(this.all().some((c: ConversationState): boolean =>
-      c.active ? !c.active.consent || !!c.active.consent.choice : !!c.job?.ready || !!c.queue.first()) || this.publishing > 0);
+      c.active ? !c.active.runner?.researchPaused && (!c.active.consent || !!c.active.consent.choice) : !!c.job?.ready || !!c.queue.first()) || this.publishing > 0);
     this.checkpoint();
     this.events.emit('background', '');
   }

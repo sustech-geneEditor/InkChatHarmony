@@ -13,6 +13,8 @@ export class PetPreferences {
   physics: boolean = true;
   gravity: boolean = true;
   work: boolean = true;
+  financeMode: string = 'auto';
+  financeEggs: boolean = true;
   envelope: boolean = true;
   avoid: boolean = true;
   haptics: boolean = true;
@@ -38,6 +40,8 @@ export function cleanPreferences(raw: PetPreferences): PetPreferences {
   clean.physics = raw.physics !== false;
   clean.gravity = typeof raw.gravity === 'boolean' ? raw.gravity : clean.physics;
   clean.work = raw.work !== false;
+  clean.financeMode = ['daily','investor'].includes(raw.financeMode) ? raw.financeMode : 'auto';
+  clean.financeEggs = raw.financeEggs !== false;
   clean.envelope = raw.envelope !== false;
   clean.avoid = raw.avoid !== false;
   clean.haptics = raw.haptics !== false;

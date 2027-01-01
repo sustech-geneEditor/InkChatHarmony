@@ -1,7 +1,7 @@
 import { SquidAtlas } from './SquidAtlas';
 import { drawPet, drawCrabFile, drawRail, drawCrabTop, crabCard, crabTools, crabLetter, PET_COLORS } from './PetSprites';
 import { petMood, moodPalette } from './PetBehavior';
-import { TOP_ACTIONS, FILE_ACTIONS } from './PetTimeline';
+import { FINANCE_IDS, TOP_ACTIONS, FILE_ACTIONS } from './PetTimeline';
 import type { PetController } from './PetController';
 
 export class PetLook {
@@ -36,7 +36,7 @@ export function previewLook(species: string, action: string, frame: number, dock
   look.mood = petMood(action);
   look.mail = action === 'mail';
   if (TOP_ACTIONS.includes(action)) look.pose = action;
-  if ((species === 'squid' && action === 'web') || FILE_ACTIONS.includes(action)) {
+  if ((species === 'squid' && action === 'web') || FILE_ACTIONS.includes(action) || FINANCE_IDS.includes(action)) {
     if (dock === 'left' || dock === 'right') look.pose = 'side';
     if (dock === 'top') look.pose = 'topHang';
     look.mirror = dock === 'right';
@@ -62,6 +62,11 @@ export function liveLook(pet: PetController, now: number): PetLook {
   look.from = pet.behavior.from;
   look.mood = pet.behavior.mood;
   look.step = pet.behavior.step;
+  const finance = pet.investorLook(now);
+  if (finance && look.pose !== 'topGrip' && look.pose !== 'topTurnIn') {
+    look.action = finance;
+    look.frame = pet.investorFrame(now);
+  }
   if (pet.recent) look.card = pet.recentPose;
   return look;
 }
@@ -101,12 +106,19 @@ export class PetImage {
 
 export class PetRenderer {
   private atlas?: SquidAtlas;
+  private financeAtlas?: SquidAtlas;
   private cards: Map<string, PetImage> = new Map<string, PetImage>();
 
   load(bytes: Uint8Array): void {
     this.atlas = new SquidAtlas(bytes);
     this.cards.clear();
   }
+
+  loadFinance(bytes: Uint8Array): void {
+    this.financeAtlas = new SquidAtlas(bytes);
+  }
+
+  financeReady(): boolean { return !!this.financeAtlas; }
 
   ready(): boolean {
     return !!this.atlas;
@@ -125,6 +137,14 @@ export class PetRenderer {
     if (look.card) {
       const hit = this.cards.get(look.key());
       if (hit) return hit;
+    }
+    if (!look.card && !look.mail && look.species === 'squid' && this.financeAtlas && FINANCE_IDS.includes(look.action) &&
+      look.pose !== 'topGrip' && look.pose !== 'topTurnIn') {
+      const atlas = this.financeAtlas;
+      const out = new PetImage(atlas.width, atlas.colors);
+      const position = look.pose.startsWith('top') ? 'top' : look.pose === 'side' ? (look.mirror ? 'right' : 'left') : 'floor';
+      out.over(atlas.frame(look.action + '_' + position, look.frame));
+      return out;
     }
     const result = look.species === 'squid' && this.atlas ? this.squid(look, this.atlas) : this.crab(look);
     if (look.card) this.cards.set(look.key(), result);

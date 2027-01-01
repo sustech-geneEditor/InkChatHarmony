@@ -12,6 +12,7 @@ import { validConnectionId } from './CredentialStore';
 import { MemoryBook } from './MemoryBook';
 import { FILE_SCHEMA, FORGET_FILES, FILE_READING_SCHEMA } from './files/FileSchema';
 import { cloneRefs } from './files/FileTypes';
+import type { CalculationCardData } from './finance/CalculationSession';
 import { TASK_SCHEMA } from './tasks/TaskSchema';
 import { restoreSearch } from './WebSearch';
 
@@ -68,6 +69,7 @@ function diskTurn(raw: Turn, old: boolean): Turn {
     t.files = cloneRefs(raw.files);
   }
   if (raw.role === 'assistant') {
+    if (!old && raw.calculations?.length) { t.calculations = raw.calculations; }
     if (!old && raw.fileCitations?.length) {
       t.fileCitations = raw.fileCitations;
     }
@@ -308,6 +310,15 @@ export class MemoryDatabase implements ProfileStorage {
     if (this.value('taskSchema') !== '1') {
       throw new Error('Unsupported task format');
     }
+    if (!this.value('financeSchema')) {
+      this.write(() => {
+        this.run('CREATE TABLE IF NOT EXISTS financial_jobs(task TEXT PRIMARY KEY,space TEXT,thread TEXT,position INTEGER,stage TEXT,model TEXT,body TEXT)');
+        ['calculation_results','calculation_evidence','market_snapshots','financial_assumptions','chart_snapshots'].forEach((table: string) => {
+          this.run('CREATE TABLE IF NOT EXISTS ' + table + '(space TEXT,thread TEXT,position INTEGER,ref TEXT,body TEXT,PRIMARY KEY(space,thread,position,ref))');
+        });
+        this.put('financeSchema','1');
+      });
+    }
     this.step = 39;
     if (!this.value('fileSchema')) {
       this.write(() => {
@@ -461,6 +472,22 @@ export class MemoryDatabase implements ProfileStorage {
       [id + '/' + pos, id, pos, turn.at ?? 0, JSON.stringify(turn), pending]);
   }
 
+  recordCalculation(thread: string, pos: number, card: CalculationCardData): void {
+    const values: string[] = [this.space, thread, String(pos), card.id];
+    this.run('INSERT OR REPLACE INTO calculation_results VALUES(?,?,?,?,?)', values.concat([card.summary]));
+    this.run('INSERT OR REPLACE INTO calculation_evidence VALUES(?,?,?,?,?)',
+      values.concat([JSON.stringify([card.name, card.formula, card.basis, card.precision, card.status, String(card.time)])]));
+    if (card.input) {
+      this.run('INSERT OR REPLACE INTO financial_assumptions VALUES(?,?,?,?,?)', values.concat([card.input]));
+    }
+    if (card.chart) {
+      this.run('INSERT OR REPLACE INTO chart_snapshots VALUES(?,?,?,?,?)', values.concat([JSON.stringify(card.chart)]));
+    }
+    if (card.name === 'get_market_data' && ['交叉核实','官方数据'].includes(card.status)) {
+      this.run('INSERT OR REPLACE INTO market_snapshots VALUES(?,?,?,?,?)', values.concat([JSON.stringify(card)]));
+    }
+  }
+
   markWrites(thread: string, pos: number, topics: string[]): void {
     const id = thread + '/' + pos;
     const raw = this.first('SELECT m.body FROM messages m JOIN conversations c ON m.thread=c.id WHERE c.space=? AND m.mid=?',
@@ -491,6 +518,7 @@ export class MemoryDatabase implements ProfileStorage {
         [t.id, this.space, t.base, t.title, Date.now(), t.turns.length]);
       for (let i = count; i < t.turns.length; i++) {
         const turn = diskTurn(t.turns[i], false);
+        turn.calculations?.forEach((card: CalculationCardData) => this.recordCalculation(t.id, i, card));
         this.insert(t.id, i, turn, turn.mode === 'ordinary' && turn.successful === true ? 2 : 0);
       }
       if (navigate) {
@@ -581,6 +609,9 @@ export class MemoryDatabase implements ProfileStorage {
       this.run('DELETE FROM last_activity WHERE space=? AND thread=?', [this.space, id]);
       FORGET_FILES.forEach((sql: string) => this.run(sql, [this.space, id]));
       this.run('DELETE FROM message_queue WHERE space=? AND thread=?', [this.space, id]);
+      ['financial_jobs','calculation_results','calculation_evidence','market_snapshots','financial_assumptions','chart_snapshots'].forEach((table: string) => {
+        this.run('DELETE FROM ' + table + ' WHERE space=? AND thread=?', [this.space, id]);
+      });
       this.run('DELETE FROM chat_tasks WHERE space=? AND thread=?', [this.space, id]);
       this.run('DELETE FROM task_notifications WHERE space=? AND thread=?', [this.space, id]);
       this.run('DELETE FROM conversation_state WHERE space=? AND thread=?', [this.space, id]);

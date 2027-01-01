@@ -4,7 +4,7 @@ import { ToolDefinition } from '../agent/AgentTypes';
 import { DocumentReader } from './DocumentReader';
 import { SheetInfo, FileMeta, FileRef, FileCard, FilePacket, FilePage, FileCitation, fileStage, fileTitle, cloneRefs } from './FileTypes';
 import { locationLabel, tableQuery } from './TableQuery';
-import { sheetLabel } from './OfficeTable';
+import { cellAddress, sheetLabel } from './OfficeTable';
 import { FileEvidence } from './FileEvidence';
 import { fullReading } from './ReadingPlan';
 import { FileCapabilities } from './FileWire';
@@ -503,6 +503,11 @@ export class FileSession {
     }
     if (meta.kind === 'sheet' && meta.sheets?.length) {
       this.status('table');
+      if (/持仓|对账单|仓位|交易流水/.test(question + meta.name)) {
+        this.record(packet, '私人表格。请使用 query_table 按列在本地处理，不要复述私人行。');
+        await this.lines(packet, i, meta.sheets[0].first, meta.sheets[0].first, allowance);
+        return;
+      }
       if (card.ref.focus) {
         this.remember(card, card.ref.focus);
         await this.lines(packet, i, card.ref.focus, Math.min(meta.lines, card.ref.focus + 9), allowance);
@@ -613,6 +618,44 @@ export class FileSession {
     const result = await tableQuery(this.reader, this.thread, meta, sheet, range, op, this.live);
     const tag = result.first ? this.evidence.add(meta.id, 0, result.first, result.last, '', result.label) : '';
     this.record(packet, tag + ' A' + (i + 1) + ' ' + result.label + ' ' + result.text);
+  }
+
+  async calculationRows(id: string, sheet: string, range: string): Promise<string[]> {
+    const card = this.cards[Number(id.slice(1)) - 1];
+    const s = card?.meta.sheets?.find((v: SheetInfo): boolean => v.name === sheet);
+    const span = range.split(':');
+    const a = cellAddress(span[0]);
+    const b = cellAddress(span[1] ?? span[0]);
+    if (!this.live() || this.contextOnly || !/^A([1-9]|10)$/.test(id) || !s || card.meta.kind !== 'sheet' ||
+      span.length > 2 || !a || !b || a.row > b.row || a.col > b.col || b.row > s.rows || b.col > s.columns ||
+      (b.row - a.row + 1) * (b.col - a.col + 1) > 400000) { throw new Error('表格范围无效、过大或授权已失效'); }
+    let first = 0;
+    let last = 0;
+    let size = 0;
+    const rows: string[] = [];
+    await this.reader.scan(this.thread, card.meta, s.start, s.end, false, this.live, (page: FilePage): boolean => {
+      const lines = page.text.split('\n');
+      for (let i = 0; i < lines.length; i++) {
+        const cells = lines[i].split('\t');
+        if (Number(cells[0]) < a.row) { continue; }
+        if (Number(cells[0]) > b.row) { return false; }
+        const values = cells.slice(1).filter((v: string): boolean => {
+          const at = cellAddress(v.split('=')[0]);
+          return !!at && at.col >= a.col && at.col <= b.col;
+        });
+        if (values.length) {
+          if (!first) { first = page.first + i; }
+          last = page.first + i;
+          const line = cells[0] + '\t' + values.join('\t');
+          size += line.length;
+          if (size > 8000000) { throw new Error('请缩小数据范围'); }
+          rows.push(line);
+        }
+      }
+      return true;
+    });
+    if (!this.live() || !first) { throw new Error('数据为空或授权已撤销'); }
+    return [rows.join('\n'), this.evidence.add(card.meta.id, 0, first, last, '', sheet + ' · ' + range)];
   }
 
   async execute(name: string, raw: string): Promise<FilePacket> {

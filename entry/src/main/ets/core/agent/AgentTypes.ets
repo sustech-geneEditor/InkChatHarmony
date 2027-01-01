@@ -32,6 +32,7 @@ export interface ToolField {
 }
 
 export interface ToolFields {
+  params?: ToolField;
   id?: ToolField;
   query?: ToolField;
   start?: ToolField;

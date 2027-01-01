@@ -1,4 +1,5 @@
 // Only SDK boundaries are stubbed. Load the actual ArkTS classes as JavaScript on Node 24+.
+import * as calculator from '../entry/src/main/ets/core/finance/engine.js';
 import { readFileSync, mkdtempSync, writeFileSync, existsSync, openSync, closeSync, fsyncSync,
   writeSync, renameSync, unlinkSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -184,7 +185,7 @@ export function runtime(ui = false, v2 = false) {
   state.notifications = [];
   state.cancelled = [];
   state.permission = true;
-  const kit = {
+  const kit = { ...calculator,
     ...deviceClock(state),
     ...mediaKit(state,fs),
     zlib:{ReturnStatus:{OK:0,STREAM_END:1},CompressFlushMode:{FINISH:4},
@@ -228,12 +229,16 @@ export function runtime(ui = false, v2 = false) {
       return fn(...args);
     }}, canIUse:()=>asset.available!==false, deviceInfo: { get sdkApiVersion(){return state.media?.api ?? 26} },
     http: {
-      RequestMethod: { POST:'POST' },
+      RequestMethod: { POST:'POST',GET:'GET' },HttpDataType:{STRING:1},
       createHttp() {
         const evt = { destroyed: false, status:200 };
         return {
           on(event, fn) { evt[event] = fn; },
           destroy() { evt.destroyed = true; },
+          async request(url,options) {
+            if(!state.publicGet) throw Error('No public fixture');
+            return {responseCode:200,result:await state.publicGet(url,options)};
+          },
           requestInStream(url, options) {
             state.requestMatches.push(options.header.Authorization === 'Bearer ' + fixture);
             evt.url = url;
@@ -264,7 +269,7 @@ export function runtime(ui = false, v2 = false) {
     'files/FileSchema','files/FileTypes','files/FileText','files/AttachmentStore','files/AttachmentManager','files/MediaCodec','files/FilePicker','files/Workers','files/OfficePackage','files/OfficeTable','files/OfficeReader','files/TableQuery','files/DocumentReader','files/FileTools','files/FileWire','files/FileEvidence','files/FileSession','files/ReadingPlan','files/ReadingJob','files/Viewer',
     'tasks/TaskSchema','MemoryDatabase','MemoryLearner','MemoryBook','tools/MemorySession','LocalVectors','MemoryRetriever','MemorySummarizer','MemoryEngine','Formula',
     'agent/AgentTypes','agent/ToolRegistry','agent/ToolCallReader','agent/ToolPolicy','agent/SearchEvidence',
-    'tools/WebSearchTool','tasks/TaskTypes','agent/AgentRunner','tasks/TaskJournal','tasks/BackgroundManager',
+    'tools/WebSearchTool','tasks/TaskTypes','finance/CalculationSession','agent/AgentRunner','tasks/TaskJournal','tasks/BackgroundManager',
     'tasks/NotificationManager','pet/PetSprites','pet/PetPhysics','pet/PetPreferences','pet/PetRail','pet/PetBehavior','pet/PetTimeline','pet/PetController','pet/SquidAtlas','pet/PetRenderer','tasks/TaskManager','tasks/TaskRow'];
   const source = names.map(core).join('\n');
   const layout = read('pages/PetLayer').split('export class PetLayout')[1].split('// Paint')[0];
@@ -284,7 +289,7 @@ export function runtime(ui = false, v2 = false) {
     'noteError,characterCount,normalizedNote,MemoryRef,matchesNote,SearchInfo,SearchReader,publicHost,searchSpans,' +
     'restoreSearch,searchLabel,CredentialStore,validConnectionId,endpoint,MemoryDatabase,MemoryLearner,MemoryBook,Topic,MemorySession,skipMemory,skipSave,' +
     'LocalVectors,MemoryEngine,MemorySummarizer,MemoryRetriever,RecallPlan,tokenEstimate,recallSafe,memoryDay,' +
-    'FILE_ACTIONS,PetImage,PetRenderer,PetLook,SquidAtlas,liveLook,previewLook,drawCrabTop,PetRail,onRail,snapRail,PetBehavior,MOODS,petMood,moodPalette,TOP_ACTIONS,STORIES,PetTimeline,galleryIds,galleryNames,motionFrame,motionLength,' +
+    'FINANCE_IDS,FINANCE_NAMES,FILE_ACTIONS,PetImage,PetRenderer,PetLook,SquidAtlas,liveLook,previewLook,drawCrabTop,PetRail,onRail,snapRail,PetBehavior,MOODS,petMood,moodPalette,TOP_ACTIONS,STORIES,PetTimeline,galleryIds,galleryNames,motionFrame,motionLength,' +
     'PetPhysics,PetController,PetRect,PetPreferences,cleanPreferences,loadPet,savePet,PET_ACTIONS,PET_NAMES,drawPet,drawRail,PET_COLORS,' +
     'pickFiles,fromSelection,cameraPhoto,pastedPhoto,scratchPdf,clearScratch,processPdf,processPicture,packImage,previewPage,previewCount,previewNumber,previewOffset,jumpTarget,FileView,PreviewLine,displaySpans,taskLabel,ReadingPlan,ReadingJob,ReadingBatch,DocumentJobs,planReading,readBatch,readingBody,readingEstimate,readingProgress,readingEvidence,fullReading,' +
     'FileSession,FileScope,sentScope,refersToFiles,fileBodyFits,FileCapabilities,FileEvidence,FileMessage,fileDefinitions,parseFileCall,fileCallFits,publicFileTopic,FILE_GUIDE,REGIONS,pictureMessage,chatFiles,regionLabel,' +
@@ -292,7 +297,7 @@ export function runtime(ui = false, v2 = false) {
     'fileTitle,fileSize,fileKind,fileName,fileLimit,checkFiles,validateFile,fileLabel,cloneRefs,messageTitle,sameRefs,decodeFile,textPages,lineText,fileSecret,fileKeywords,matchScore,explicitPage,wantsPageImage,pictureSlices,rotatedPhoto,FILE_AUTO_PROMPT,FILE_BLOCK,' +
     'QueueMessage,ChatTask,TaskManager,TaskJournal,ConversationState,MessageQueue,TEMPORARY_ID,bindTasks,ReplyLink,TaskEvents,' +
     'BackgroundManager,NotificationManager,NotificationOptions,quietAt,redactReply,canStoreText,interruptionText,' +
-    'formulaScript,hasFormula,formulaPieces,publicQuery,webPermission,AgentRunner,ToolCallReader,SearchEvidence' + (ui ? ',Index,MemoryPanel,PetSettings,FilePreview':'');
+    'CalculationSession,FinancialResearchJob,calculationStage,recalculate,formulaScript,hasFormula,formulaPieces,publicQuery,webPermission,AgentRunner,ToolCallReader,SearchEvidence' + (ui ? ',Index,MemoryPanel,PetSettings,FilePreview':'');
   const init = new Function(...Object.keys(kit), convert(source + '\n' + page + '\n' + panel + '\n' + petPanel + '\n' + filePreview) + '\nreturn {' + api + '};');
   const classes = init(...Object.values(kit));
   if (ui) {

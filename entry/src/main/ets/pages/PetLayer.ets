@@ -3,7 +3,7 @@ import { batteryInfo } from '@kit.BasicServicesKit';
 import { PetController } from '../core/pet/PetController';
 import { PetRect, limitTo } from '../core/pet/PetPhysics';
 import { PetImage, PetRenderer, liveLook, previewLook } from '../core/pet/PetRenderer';
-import { motionLength, STORIES } from '../core/pet/PetTimeline';
+import { FINANCE_IDS, motionLength, STORIES } from '../core/pet/PetTimeline';
 import { pulse } from './Haptics';
 
 export class PetLayout {
@@ -29,6 +29,16 @@ function preparePet(ui: UIContext, species: string): void {
     } catch {
       // The original bundled crab remains available even if a resource cannot be opened.
     }
+  }
+}
+
+function prepareFinance(ui: UIContext, action: string): void {
+  if (!FINANCE_IDS.includes(action) || renderer.financeReady()) { return; }
+  try {
+    const host = ui.getHostContext();
+    if (host) { renderer.loadFinance(host.resourceManager.getRawFileContentSync('mozi_finance.bin')); }
+  } catch {
+    // Keep the original pet available if this optional atlas is damaged.
   }
 }
 
@@ -216,6 +226,7 @@ export struct PetLayer {
     if (this.lastDraw !== key || this.previous !== this.petSize) {
       this.previous = this.petSize;
       this.lastDraw = key;
+      prepareFinance(this.getUIContext(), look.action);
       const frame = hide ? new PetImage(24, []) : renderer.render(look);
       this.shown = frame;
       this.letter = !!frame.letter;
@@ -311,9 +322,10 @@ export struct PetPreview {
 
   private draw(): void {
     if (!this.ready) return;
+    prepareFinance(this.getUIContext(), this.action);
     const image = renderer.render(previewLook(this.species, this.action, this.frame, this.dock));
     paintPet(this.ctx, image, this.petSize, this.getUIContext().vp2px(1));
-    if (this.species === 'squid' && this.action === 'web') {
+    if (this.species === 'squid' && (this.action === 'web' || FINANCE_IDS.includes(this.action))) {
       const s = this.petSize;
       this.ctx.fillStyle = '#A184E8';
       if (this.dock === 'left' || this.dock === 'right') {

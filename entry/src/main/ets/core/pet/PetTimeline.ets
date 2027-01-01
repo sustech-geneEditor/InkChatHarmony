@@ -23,6 +23,9 @@ const EXTRA_NAMES: string[] = [
   '收进待办篮','换一张纸','盖个小章','拨算盘','整理文件','削铅笔',
   '喝口热茶','小夜灯','充满电啦','晒太阳'
 ];
+export const FINANCE_NAMES: string[] = '全套小西装 白卷毛领带 轻巧眼镜装 股神上班 迷你办公室 随身小算盘 翻阅年报 读财经报 喝汽水思考 复古计算器 黑板估值 多手会计师 盯盘看走势 交叉核对 反方质疑 清点资产 定投存钱 压力测试 策略回测 盖章交卷 眼镜滑落 偷吃饼干 看报睡着 年报太重 领带绊脚 擦擦眼镜 数错硬币 汽水喷脸 伸手捡笔 背手散步 午后打盹 突然开窍 护住财报 假装忙碌 点点眼镜 护住卷毛 敲敲财报 藏起汽水 连戳生气 拎起护镜 拖动飘领带 摸头歪镜 落地整理 慢悠悠爬行 便携看盘 键盘办公 角落读简报 淡定看年报'.split(' ');
+export const FINANCE_IDS: string[] = FINANCE_NAMES.map((name: string, i: number): string =>
+  'finance_' + (i + 1).toString().padStart(2, '0'));
 export const STORIES: string[] = ['letterStory','mathStory','bookStory','inkStory','busyStory','fallStory','crabStory'];
 const STORY_NAMES: string[] = ['爱心印章','聪明过头','偷懒被发现','喷墨翻车','多任务崩溃','我才没有摔倒','梦见小螃蟹'];
 const STORY_LENGTHS: number[] = [100, 72, 64, 54, 72, 48, 80];
@@ -48,6 +51,7 @@ export function galleryNames(species: string): string[] {
 }
 
 export function motionLength(species: string, action: string): number {
+  if (FINANCE_IDS.includes(action)) return 40;
   const index = STORIES.indexOf(action);
   return index >= 0 ? STORY_LENGTHS[index] : species === 'squid' ? 12 : 10;
 }
@@ -55,7 +59,7 @@ export function motionLength(species: string, action: string): number {
 export function motionFrame(species: string, action: string, elapsed: number, fps: number): number {
   const count = motionLength(species, action);
   const scene = STORIES.includes(action);
-  const frame = Math.floor(Math.max(0, elapsed) * (scene ? 10 : fps) / 1000);
+  const frame = Math.floor(Math.max(0, elapsed) * (scene || FINANCE_IDS.includes(action) ? 10 : fps) / 1000);
   return scene ? Math.min(count - 1, frame) : frame % count;
 }
 

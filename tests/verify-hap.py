@@ -45,7 +45,7 @@ def inspect(args):
         data = json.loads(archive.read("module.json"))
         app = data["app"]
         check(app["bundleName"] == old["bundleName"] == "com.inkchat.mobile", "Different bundle name")
-        check(app["versionName"] == "3.3.1" and app["versionCode"] == 3030002, "Wrong candidate version")
+        check(app["versionName"] == "3.4.0" and app["versionCode"] == 3040000, "Wrong candidate version")
         check(app["versionCode"] > old["versionCode"], "Version code is not increasing")
         perms = sorted(p["name"] for p in data["module"].get("requestPermissions", []))
         check(perms == ["ohos.permission.INTERNET", "ohos.permission.VIBRATE"], "Unexpected permission set")
@@ -59,6 +59,8 @@ def inspect(args):
         check(len(images) == 1, "Missing pet atlas")
         art = archive.read(images[0])
         check(art == (ROOT / "entry/src/main/resources/rawfile/mozi.bin").read_bytes(), "Stale pet atlas")
+        extra = [n for n in files if n.endswith("/mozi_finance.bin")]
+        check(len(extra) == 1 and archive.read(extra[0]) == (ROOT / "entry/src/main/resources/rawfile/mozi_finance.bin").read_bytes(), "Missing or stale investor atlas")
         check(any(n.endswith("/modules.abc") and archive.getinfo(n).file_size for n in files), "No compiled ArkTS")
     return dict(bundle=app["bundleName"], version=app["versionName"], versionCode=app["versionCode"],
                 previousVersionCode=old["versionCode"], sha256=sha256(args.candidate.read_bytes()).hexdigest(),

@@ -54,6 +54,7 @@ export function canStoreText(text: string, key: string): boolean {
 }
 
 export class QueueMessage {
+  market?: boolean;
   id: string = util.generateRandomUUID(true);
   submittedAt?: number;
   zone?: ClockZone;
@@ -148,6 +149,8 @@ export class ChatTask {
   tools?: MemorySession;
   files?: FileSession;
   job?: ReadingJob;
+  researchPauseAt: number = 0;
+  marketCalls: number = 0;
   http: number = 0;
   began: boolean = false;
   revoked: boolean = false;
@@ -275,6 +278,21 @@ export class ConversationState {
 
 export function taskLabel(stage: string): string {
   switch (stage) {
+    case 'researchPaused': return '研究已暂停';
+    case 'abacus': return '拨动算盘';
+    case 'formulaCalc': return '核对公式';
+    case 'market': return '核实行情';
+    case 'annual': return '查阅财报';
+    case 'accounting': return '核对数据';
+    case 'dcf': return '现金流折现';
+    case 'dca': return '测算定投';
+    case 'portfolio': return '分析组合';
+    case 'risk': return '评估风险';
+    case 'backtest': return '策略回测';
+    case 'compare': return '对照报告';
+    case 'review': return '同模型反方复核';
+    case 'calcDone': return '计算完成';
+    case 'calcMissing': return '数据待补充';
     case 'prepare': return '准备中';
     case 'photo': return '查看图片';
     case 'scan': return '识别文字';

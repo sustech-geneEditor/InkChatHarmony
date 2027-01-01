@@ -164,7 +164,8 @@ function sharedValues(source: string): string[] {
   return values;
 }
 
-function sheetRows(source: string, shared: string[], writer: SheetWriter): void {
+function sheetRows(source: string, shared: string[], writer: SheetWriter, dates: Set<number>, epoch: boolean): void {
+  let styled = false;
   let row = 0;
   let col = 0;
   let type = '';
@@ -187,6 +188,7 @@ function sheetRows(source: string, shared: string[], writer: SheetWriter): void 
         col = addr.col;
       } else { col++; }
       type = partAttribute(attrs, 't');
+      styled = dates.has(Number(partAttribute(attrs, 's') || 0));
       value = '';
       formula = '';
       derived = false;
@@ -203,7 +205,14 @@ function sheetRows(source: string, shared: string[], writer: SheetWriter): void 
         if (!/^\d+$/.test(value) || Number(value) >= shared.length) { throw new Error(BAD_TABLE); }
         value = shared[Number(value)];
       }
-      const display = type === 'e' ? '错误值' + JSON.stringify(value) : type === 'b' ? (value === '1' ? 'true' : 'false') : cellValue(value, type === '' || type === 'n');
+      let display = type === 'e' ? '错误值' + JSON.stringify(value) : type === 'b' ? (value === '1' ? 'true' : 'false') : cellValue(value, type === '' || type === 'n');
+      if (styled && (!type || type === 'n') && value && Number(value) >= 0 && Number(value) < 2900000) {
+        const n = Number(value);
+        if (epoch || Math.floor(n) !== 60) {
+          const stamp = new Date(Math.round((n - (epoch ? 24107 : (n < 60 ? 25568 : 25569))) * 86400000));
+          display = JSON.stringify(stamp.toISOString().slice(0, Number.isInteger(n) ? 10 : 19));
+        }
+      }
       const computed = derived ? '|公式=' + JSON.stringify(formula || '共享公式') : '';
       data.push(columnName(col) + row + '=' + (derived && !value ? '缺少缓存' : display) + computed);
       capture = '';
@@ -217,7 +226,26 @@ export async function excelTable(pkg: OfficePackage, meta: FileMeta): Promise<Fi
   const shared = sharedValues(await pkg.xml('xl/sharedStrings.xml', true));
   const files: string[] = [];
   const names: string[] = [];
+  let epoch = false;
+  const dates = new Set<number>();
+  const formats = new Set<number>([14,15,16,17,22,27,28,29,30,31,34,35,36,50,51,52,53,54,55,56,57,58]);
+  let inside = false;
+  let style = 0;
+  const xml = await pkg.xml('xl/styles.xml', true);
+  if (xml) {
+    partEvents(xml, (tag: string, attrs: string, end: boolean) => {
+      if (tag === 'cellXfs') { inside = !end; }
+      if (tag === 'numFmt' && !end && /y{2}|d{1,4}[-/]|m+[-/]d/i.test(partAttribute(attrs, 'formatCode').replace(/"[^"]*"|\\./g, ''))) {
+        formats.add(Number(partAttribute(attrs, 'numFmtId')));
+      }
+      if (tag === 'xf' && inside && !end) {
+        if (formats.has(Number(partAttribute(attrs, 'numFmtId')))) { dates.add(style); }
+        style++;
+      }
+    });
+  }
   partEvents(await pkg.xml(path), (tag: string, attrs: string, end: boolean) => {
+    if (tag === 'workbookPr' && !end) { epoch = /^(1|true)$/.test(partAttribute(attrs, 'date1904')); }
     if (tag !== 'sheet' || end) { return; }
     const part = links.get(partAttribute(attrs, 'id'));
     if (!part || !/^xl\/worksheets\/[^/]+\.xml$/.test(part)) { throw new Error(BAD_TABLE); }
@@ -227,7 +255,7 @@ export async function excelTable(pkg: OfficePackage, meta: FileMeta): Promise<Fi
   const writer = new SheetWriter();
   for (let i = 0; i < files.length; i++) {
     writer.begin(names[i]);
-    sheetRows(await pkg.xml(files[i]), shared, writer);
+    sheetRows(await pkg.xml(files[i]), shared, writer, dates, epoch);
     writer.finish();
   }
   meta.warning = '读取已保存的值，公式不重算。日期可能为序列号，图表未解析。';

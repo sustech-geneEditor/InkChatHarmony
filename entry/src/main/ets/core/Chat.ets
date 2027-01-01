@@ -1,3 +1,4 @@
+import type { CalculationCardData } from './finance/CalculationSession';
 import type { FileRef, FileCitation } from './files/FileTypes';
 import { ClockZone, historyLabel } from './TimeContext';
 import { ToolCallReader, AgentPacket } from './agent/ToolCallReader';
@@ -25,6 +26,7 @@ export class Turn {
   fileContext?: boolean;
   fileAnchor?: FileRef;
   fileSources?: string[];
+  calculations?: CalculationCardData[];
   fileCitations?: FileCitation[];
   at?: number;
   zone?: ClockZone;
@@ -137,7 +139,8 @@ export function conversationInput(turns: Turn[], context: string, standalone: bo
         .map((span: SearchSpan): string => span.source < 0 ? span.text : '').join('')
         .replace(/https?:\/\/[^\s)）】]+/gi, '[网页]') : answer.content;
       // Evidence IDs start at F1 for each request. A previous answer's numbers cannot be reused.
-      const text = answer.fileContext ? raw.replace(/\[F\d+\]/g, '') : raw;
+      const plain = answer.calculations?.length ? raw.replace(/\[[CM]\d+\]/g, '') : raw;
+        const text = answer.fileContext ? plain.replace(/\[F\d+\]/g, '') : plain;
       const prior = question.content || (question.files?.length ? '请分析这轮附件。' : '');
       const cost = tokenEstimate(prior) + tokenEstimate(text || '[网页来源]') + 12;
       if (cost > remaining) {
